@@ -1,0 +1,1279 @@
+import argparse
+import base64
+import fnmatch
+import hashlib
+import hmac
+import inspect
+import json
+import mimetypes
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlparse
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+
+try:
+    from mcp.types import Icon
+except ImportError:  # pragma: no cover
+    Icon = None  # type: ignore[assignment]
+
+try:
+    import uvicorn
+except ImportError:  # pragma: no cover
+    uvicorn = None
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Load KEY=VALUE pairs from .env without overwriting existing OS env vars."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+BASE_DIR = Path(os.environ.get("BUILDER_MCP_DIR", Path(__file__).resolve().parent)).resolve()
+_load_dotenv(BASE_DIR / ".env")
+
+HOST = (
+    os.environ.get("BUILDER_MCP_HOST")
+    or os.environ.get("MCP_HOST")
+    or "127.0.0.1"
+).strip() or "127.0.0.1"
+PORT = int(
+    os.environ.get("BUILDER_MCP_PORT")
+    or os.environ.get("MCP_PORT")
+    or "8000"
+)
+
+WORKSPACE_RAW = (
+    os.environ.get("BUILDER_WORKSPACE_ROOT")
+    or os.environ.get("MCP_WORKSPACE_ROOT")
+    or str(BASE_DIR / "workspaces")
+).strip()
+WORKSPACE_PATH = Path(WORKSPACE_RAW)
+WORKSPACE_ROOT = (WORKSPACE_PATH if WORKSPACE_PATH.is_absolute() else (BASE_DIR / WORKSPACE_PATH)).resolve()
+WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+
+EXTRA_ROOTS_RAW = os.environ.get("BUILDER_EXTRA_ALLOWED_ROOTS", "").strip()
+STATIC_ALLOWED_ROOTS: list[Path] = [WORKSPACE_ROOT, BASE_DIR]
+if EXTRA_ROOTS_RAW:
+    for item in EXTRA_ROOTS_RAW.split(";"):
+        p = item.strip()
+        if p:
+            resolved = Path(p).resolve()
+            if resolved not in STATIC_ALLOWED_ROOTS:
+                STATIC_ALLOWED_ROOTS.append(resolved)
+
+AUDIT_LOG_RAW = os.environ.get("BUILDER_AUDIT_LOG_PATH", str(BASE_DIR / "logs" / "audit.jsonl")).strip()
+AUDIT_LOG_PATH = (
+    Path(AUDIT_LOG_RAW) if Path(AUDIT_LOG_RAW).is_absolute() else (BASE_DIR / AUDIT_LOG_RAW)
+).resolve()
+
+APPROVALS_RAW = os.environ.get(
+    "BUILDER_APPROVALS_PATH", str(BASE_DIR / "logs" / "approved_workspaces.json")
+).strip()
+APPROVALS_PATH = (
+    Path(APPROVALS_RAW) if Path(APPROVALS_RAW).is_absolute() else (BASE_DIR / APPROVALS_RAW)
+).resolve()
+
+REQUIRE_WORKSPACE_APPROVAL = os.environ.get("BUILDER_REQUIRE_APPROVAL", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+MAX_OUTPUT_BYTES = int(os.environ.get("BUILDER_MAX_OUTPUT_BYTES", "65536"))
+COMMAND_TIMEOUT_SEC = int(os.environ.get("BUILDER_COMMAND_TIMEOUT_SEC", "180"))
+
+SERVERS_CONFIG = BASE_DIR / "mcp-servers.json"
+
+AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+OAUTH_CLIENT_ID = os.environ.get("MCP_OAUTH_CLIENT_ID", "").strip()
+OAUTH_CLIENT_SECRET = os.environ.get("MCP_OAUTH_CLIENT_SECRET", "").strip()
+SITE_URL = (
+    os.environ.get("MCP_URL")
+    or os.environ.get("MCP_PUBLIC_URL", "").replace("/mcp", "")
+    or ""
+).strip().rstrip("/")
+ALLOWED_HOSTS_ENV = os.environ.get("MCP_ALLOWED_HOSTS", "").strip()
+
+APP_NAME = os.environ.get("MCP_APP_NAME", "Robist-Remote-Builder").strip() or "Robist-Remote-Builder"
+APP_SLUG = (
+    os.environ.get("MCP_APP_SLUG", "").strip()
+    or re.sub(r"[^a-z0-9-]+", "-", APP_NAME.lower()).strip("-")
+    or "robist-remote-builder"
+)
+APP_DESCRIPTION = (
+    os.environ.get(
+        "MCP_APP_DESCRIPTION",
+        "Sandboxed remote project builder, file, venv, and test runner MCP tools",
+    ).strip()
+)
+APP_ICON_URL = os.environ.get("MCP_APP_ICON_URL", "").strip()
+APP_ICON_PATH_RAW = os.environ.get("MCP_APP_ICON_PATH", "assets/robist-icon-256.png").strip()
+APP_ICON_FILE = (
+    Path(APP_ICON_PATH_RAW)
+    if Path(APP_ICON_PATH_RAW).is_absolute()
+    else (BASE_DIR / APP_ICON_PATH_RAW)
+).resolve()
+
+ICON_LINK_TAG = '<link rel="icon" type="image/png" sizes="128x128" href="/icon.png">'
+OAUTH_ENABLED = bool(OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET)
+
+DENY_PATTERNS = [
+    r"\brm\s+-rf\s+/\b",
+    r"\bformat\b",
+    r"\bdiskpart\b",
+    r"\bshutdown\b",
+    r"\bInvoke-WebRequest\b.*\|.*\b(iex|Invoke-Expression)\b",
+]
+
+_STATE_LOCK = threading.Lock()
+
+# Ephemeral in-memory OAuth stores (for personal/local testing only)
+_AUTH_CODES: dict[str, dict[str, Any]] = {}
+_ACCESS_TOKENS: dict[str, dict[str, Any]] = {}
+_REFRESH_TOKENS: dict[str, dict[str, Any]] = {}
+
+
+@dataclass(frozen=True)
+class _GitIgnoreRule:
+    base_dir: Path
+    pattern: str
+    negated: bool
+    dir_only: bool
+    anchored: bool
+
+
+class _GitIgnoreMatcher:
+    """Evaluates .gitignore rules relative to their declaring directory."""
+
+    def __init__(self, rules: list[_GitIgnoreRule] | None = None) -> None:
+        self.rules: list[_GitIgnoreRule] = list(rules or [])
+
+    def extend_from_dir(self, directory: Path) -> "_GitIgnoreMatcher":
+        gitignore_file = directory / ".gitignore"
+        if not gitignore_file.is_file():
+            return self
+        try:
+            lines = gitignore_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return self
+
+        new_rules = list(self.rules)
+        for raw_line in lines:
+            rule = self._parse_line(directory, raw_line)
+            if rule is not None:
+                new_rules.append(rule)
+        return _GitIgnoreMatcher(new_rules)
+
+    @staticmethod
+    def _parse_line(base_dir: Path, raw_line: str) -> _GitIgnoreRule | None:
+        line = raw_line.rstrip("\r\n")
+        if not line or line.lstrip().startswith("#"):
+            return None
+
+        # Strip trailing unescaped spaces
+        while line.endswith(" ") and not line.endswith("\\ "):
+            line = line[:-1]
+        line = line.replace("\\ ", " ")
+        if not line:
+            return None
+
+        negated = False
+        if line.startswith("!"):
+            negated = True
+            line = line[1:]
+        if not line:
+            return None
+
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line[:-1]
+        if not line:
+            return None
+
+        anchored = line.startswith("/")
+        if anchored:
+            line = line[1:]
+        if not line:
+            return None
+
+        return _GitIgnoreRule(
+            base_dir=base_dir,
+            pattern=line,
+            negated=negated,
+            dir_only=dir_only,
+            anchored=anchored or ("/" in line),
+        )
+
+    @staticmethod
+    def _match_pattern(pattern: str, candidate: str) -> bool:
+        if "**" not in pattern:
+            return fnmatch.fnmatchcase(candidate, pattern)
+        # Convert gitignore ** globs to regex
+        parts = pattern.split("**")
+        regex_parts: list[str] = ["^"]
+        for i, part in enumerate(parts):
+            escaped = fnmatch.translate(part)
+            if escaped.endswith(r"\Z"):
+                escaped = escaped[:-2]
+            elif escaped.endswith("$"):
+                escaped = escaped[:-1]
+            regex_parts.append(escaped)
+            if i < len(parts) - 1:
+                regex_parts.append(".*")
+        regex_parts.append("$")
+        return re.match("".join(regex_parts), candidate) is not None
+
+    def is_ignored(self, target: Path, is_dir: bool) -> bool:
+        if target.name == ".git":
+            return True
+
+        ignored = False
+        for rule in self.rules:
+            try:
+                rel = target.relative_to(rule.base_dir).as_posix()
+            except ValueError:
+                continue
+            if not rel or rel == ".":
+                continue
+
+            if rule.dir_only and not is_dir:
+                continue
+
+            candidate = rel if rule.anchored else target.name
+            if self._match_pattern(rule.pattern, candidate):
+                ignored = not rule.negated
+        return ignored
+
+
+def _load_gitignore_matcher(start_dir: Path) -> _GitIgnoreMatcher:
+    """Load any ancestor .gitignore files up to approved/static roots, then start_dir."""
+    ancestors: list[Path] = []
+    cur = start_dir
+    stop_roots = set(STATIC_ALLOWED_ROOTS)
+    while True:
+        ancestors.append(cur)
+        if cur in stop_roots or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    matcher = _GitIgnoreMatcher()
+    for d in reversed(ancestors):
+        matcher = matcher.extend_from_dir(d)
+    return matcher
+
+
+def _audit_log(
+    tool: str,
+    decision: str,
+    target_path: str,
+    approval_id: str = "",
+    session_id: str = "",
+    detail: str = "",
+) -> None:
+    try:
+        AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "ts": int(time.time()),
+            "tool": tool,
+            "decision": decision,
+            "target_path": target_path,
+            "approval_id": approval_id,
+            "session_id": session_id,
+            "detail": detail,
+        }
+        with _STATE_LOCK:
+            with AUDIT_LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=True) + "\n")
+    except OSError:
+        pass
+
+
+def _load_approvals() -> dict[str, dict[str, Any]]:
+    if not APPROVALS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(APPROVALS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_approvals(approvals: dict[str, dict[str, Any]]) -> None:
+    APPROVALS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = APPROVALS_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(approvals, indent=2), encoding="utf-8")
+    tmp_path.replace(APPROVALS_PATH)
+
+
+def _get_session_approved_roots(approvals: dict[str, dict[str, Any]], session_id: str, now: int) -> list[Path]:
+    sid = session_id.strip()
+    if not sid:
+        return []
+    roots: list[Path] = []
+    for grant in approvals.values():
+        if grant.get("revoked") or int(grant.get("expires_at", 0)) <= now:
+            continue
+        if not hmac.compare_digest(str(grant.get("session_id", "")).strip(), sid):
+            continue
+        raw_root = str(grant.get("resolved_path") or grant.get("rel_path") or "").strip()
+        if raw_root:
+            p = Path(raw_root).resolve()
+            if p not in roots:
+                roots.append(p)
+    return roots
+
+
+def _resolve_candidate_path(path_input: str, session_roots: list[Path] | None = None) -> Path:
+    clean = (path_input or "").strip()
+    if not clean:
+        raise ValueError("Path cannot be empty")
+    candidate = Path(clean)
+    if candidate.is_absolute():
+        return candidate.resolve()
+
+    base_candidate = (BASE_DIR / clean).resolve()
+    if base_candidate.exists():
+        return base_candidate
+
+    if session_roots:
+        for root in session_roots:
+            if clean in (".", root.name):
+                return root
+            joined = (root / clean).resolve()
+            if joined.exists():
+                return joined
+
+    ws_candidate = (WORKSPACE_ROOT / clean).resolve()
+    return ws_candidate
+
+
+def _is_under_roots(target: Path, roots: list[Path]) -> Path | None:
+    for root in roots:
+        if target == root or root in target.parents:
+            return root
+    return None
+
+
+def _html_page(title: str, body_html: str) -> str:
+    return (
+        "<!doctype html>"
+        '<html lang="en">'
+        "<head>"
+        '<meta charset="utf-8">'
+        f"<title>{title}</title>"
+        f"{ICON_LINK_TAG}"
+        "</head>"
+        f"<body>{body_html}</body>"
+        "</html>"
+    )
+
+
+def _inject_icon_link(html: str) -> str:
+    if 'href="/icon.png"' in html:
+        return html
+    if re.search(r"<head[^>]*>", html, flags=re.IGNORECASE):
+        return re.sub(
+            r"(<head[^>]*>)",
+            rf"\1{ICON_LINK_TAG}",
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    return f"<head>{ICON_LINK_TAG}</head>{html}"
+
+
+def _mime_from_target(target: str) -> str:
+    clean = urlparse(target).path if "://" in target else target
+    if clean.lower().endswith(".svg"):
+        return "image/svg+xml"
+    mime_type, _ = mimetypes.guess_type(clean)
+    return mime_type or "image/png"
+
+
+def _mcp_sdk_icons() -> list[Any]:
+    if Icon is None or not APP_ICON_URL:
+        return []
+    mime_type = _mime_from_target(APP_ICON_URL)
+    sizes = ["any"] if mime_type == "image/svg+xml" else ["256x256"]
+    return [Icon(src=APP_ICON_URL, mimeType=mime_type, sizes=sizes)]
+
+
+def _build_transport_security() -> TransportSecuritySettings:
+    allowed_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    candidates: list[str] = []
+
+    if SITE_URL:
+        parsed = urlparse(SITE_URL)
+        if parsed.hostname:
+            candidates.append(parsed.hostname)
+            if parsed.port:
+                candidates.append(f"{parsed.hostname}:{parsed.port}")
+
+    if ALLOWED_HOSTS_ENV:
+        for item in ALLOWED_HOSTS_ENV.split(","):
+            host = item.strip()
+            if host:
+                candidates.append(host)
+
+    for host in candidates:
+        if host not in allowed_hosts:
+            allowed_hosts.append(host)
+
+    allowed_origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    if SITE_URL and SITE_URL not in allowed_origins:
+        allowed_origins.append(SITE_URL)
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
+def _build_fastmcp() -> FastMCP:
+    sdk_icons = _mcp_sdk_icons()
+    kwargs: dict[str, Any] = {"transport_security": _build_transport_security()}
+    sig = inspect.signature(FastMCP.__init__).parameters
+    if "instructions" in sig and APP_DESCRIPTION:
+        kwargs["instructions"] = APP_DESCRIPTION
+    if "website_url" in sig and SITE_URL:
+        kwargs["website_url"] = SITE_URL
+    if "icons" in sig and sdk_icons:
+        kwargs["icons"] = sdk_icons
+
+    server = FastMCP(APP_NAME, **kwargs)
+    low_level = getattr(server, "_mcp_server", None)
+    if low_level is not None and sdk_icons and hasattr(low_level, "icons"):
+        if not getattr(low_level, "icons", None):
+            low_level.icons = sdk_icons
+    return server
+
+
+mcp = _build_fastmcp()
+
+
+def _base_url(request: Request) -> str:
+    if SITE_URL:
+        return SITE_URL
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or str(request.base_url)
+    )
+    if host.startswith("http://") or host.startswith("https://"):
+        return host.rstrip("/")
+    return f"{proto}://{host}".rstrip("/")
+
+
+def _icon_entries() -> list[dict[str, Any]]:
+    if not APP_ICON_URL:
+        return []
+    mime_type = _mime_from_target(APP_ICON_URL)
+    return [
+        {
+            "src": APP_ICON_URL,
+            "type": mime_type,
+            "mimeType": mime_type,
+            "sizes": ["any"] if mime_type == "image/svg+xml" else ["256x256"],
+        }
+    ]
+
+
+def _mcp_card(base_url: str) -> dict[str, Any]:
+    icons = _icon_entries()
+    card: dict[str, Any] = {
+        "name": APP_SLUG,
+        "title": APP_NAME,
+        "description": APP_DESCRIPTION,
+        "version": "1.3.0",
+        "remotes": [{"type": "streamable-http", "url": f"{base_url}/mcp"}],
+        "oauth": {
+            "authorization_server": f"{base_url}/.well-known/oauth-authorization-server",
+            "protected_resource": f"{base_url}/.well-known/oauth-protected-resource",
+        },
+    }
+    if icons:
+        card["icon"] = icons[0]["src"]
+        card["icons"] = icons
+    return card
+
+
+def _verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
+    if not code_challenge:
+        return True
+    if method in ("", "plain"):
+        return hmac.compare_digest(code_verifier, code_challenge)
+    if method == "S256":
+        digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
+        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        return hmac.compare_digest(computed, code_challenge)
+    return False
+
+
+def _issue_token_pair(client_id: str, scope: str = "mcp:access") -> dict[str, Any]:
+    now = int(time.time())
+    access_token = secrets.token_urlsafe(32)
+    refresh_token = secrets.token_urlsafe(32)
+    expires_in = 3600
+
+    _ACCESS_TOKENS[access_token] = {
+        "client_id": client_id,
+        "scope": scope,
+        "expires_at": now + expires_in,
+    }
+    _REFRESH_TOKENS[refresh_token] = {
+        "client_id": client_id,
+        "scope": scope,
+    }
+    return {
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": expires_in,
+        "refresh_token": refresh_token,
+        "scope": scope,
+    }
+
+
+def _is_valid_oauth_bearer(token: str) -> bool:
+    record = _ACCESS_TOKENS.get(token)
+    if not record:
+        return False
+    if record["expires_at"] <= int(time.time()):
+        _ACCESS_TOKENS.pop(token, None)
+        return False
+    return True
+
+
+class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
+    """Ensures every text/html response includes the /icon.png link in <head>."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        content_type = response.headers.get("content-type", "")
+        if "text/html" not in content_type.lower():
+            return response
+
+        body = b""
+        async for chunk in response.body_iterator:
+            body += chunk
+
+        encoding = response.charset or "utf-8"
+        updated_html = _inject_icon_link(body.decode(encoding, errors="replace"))
+        headers = dict(response.headers)
+        headers.pop("content-length", None)
+        return Response(
+            content=updated_html.encode(encoding),
+            status_code=response.status_code,
+            headers=headers,
+            media_type="text/html",
+        )
+
+
+class MCPAuthMiddleware(BaseHTTPMiddleware):
+    """Allows discovery/health/favicon/OAuth routes and checks Bearer or OAuth tokens on /mcp."""
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if (
+            path == "/"
+            or path == "/healthz"
+            or path == "/favicon.ico"
+            or path == "/icon.png"
+            or path.startswith("/.well-known/")
+            or path.startswith("/oauth/")
+        ):
+            return await call_next(request)
+
+        auth_required = bool(AUTH_TOKEN or OAUTH_ENABLED)
+        if not auth_required:
+            return await call_next(request)
+
+        auth = request.headers.get("authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:].strip()
+            if AUTH_TOKEN and hmac.compare_digest(token, AUTH_TOKEN):
+                return await call_next(request)
+            if OAUTH_ENABLED and _is_valid_oauth_bearer(token):
+                return await call_next(request)
+
+        base = _base_url(request)
+        return JSONResponse(
+            {"error": "Unauthorized"},
+            status_code=401,
+            headers={
+                "WWW-Authenticate": (
+                    f'Bearer realm="{APP_SLUG}", '
+                    f'resource_metadata="{base}/.well-known/oauth-protected-resource"'
+                )
+            },
+        )
+
+
+def _require_approved_workspace(
+    tool_name: str,
+    path_input: str,
+    approval_id: str = "",
+    session_id: str = "",
+    require_write: bool = False,
+) -> tuple[Path, Path]:
+    """Verify session/approval grant dynamically from storage and return (target, approved_root)."""
+    now = int(time.time())
+    with _STATE_LOCK:
+        approvals = _load_approvals()
+
+    if not REQUIRE_WORKSPACE_APPROVAL:
+        target = _resolve_candidate_path(path_input)
+        matched = _is_under_roots(target, STATIC_ALLOWED_ROOTS) or WORKSPACE_ROOT
+        _audit_log(tool_name, "allowed_unrestricted", str(target), approval_id, session_id)
+        return target, matched
+
+    sid = session_id.strip()
+    aid = approval_id.strip()
+    session_roots = _get_session_approved_roots(approvals, sid, now)
+    target = _resolve_candidate_path(path_input, session_roots=session_roots)
+
+    if aid:
+        grant = approvals.get(aid)
+        if not grant:
+            _audit_log(tool_name, "denied_unknown_approval", str(target), aid, sid)
+            raise PermissionError(f"Unknown approval_id: {aid}")
+        if grant.get("revoked"):
+            _audit_log(tool_name, "denied_revoked", str(target), aid, sid)
+            raise PermissionError(f"Approval has been revoked: {aid}")
+        if int(grant.get("expires_at", 0)) <= now:
+            _audit_log(tool_name, "denied_expired", str(target), aid, sid)
+            raise PermissionError(f"Approval has expired: {aid}")
+        expected_sid = str(grant.get("session_id", "")).strip()
+        if expected_sid and sid and not hmac.compare_digest(expected_sid, sid):
+            _audit_log(tool_name, "denied_session_mismatch", str(target), aid, sid)
+            raise PermissionError("session_id does not match the approved workspace grant.")
+        if require_write and not bool(grant.get("allow_write", False)):
+            _audit_log(tool_name, "denied_read_only", str(target), aid, sid)
+            raise PermissionError("This approval is read-only; re-approve with allow_write=True.")
+        grant_root = Path(str(grant.get("resolved_path") or grant.get("rel_path") or "")).resolve()
+        if target == grant_root or grant_root in target.parents:
+            _audit_log(tool_name, "allowed_by_id", str(target), aid, sid)
+            return target, grant_root
+        _audit_log(tool_name, "denied_scope", str(target), aid, sid, f"root={grant_root}")
+        raise PermissionError(f"Path '{path_input}' is outside approved workspace '{grant_root}'.")
+
+    if sid:
+        best_root: Path | None = None
+        best_grant_id = ""
+        for existing_id, grant in approvals.items():
+            if grant.get("revoked") or int(grant.get("expires_at", 0)) <= now:
+                continue
+            if not hmac.compare_digest(str(grant.get("session_id", "")).strip(), sid):
+                continue
+            if require_write and not bool(grant.get("allow_write", False)):
+                continue
+            raw_root = str(grant.get("resolved_path") or grant.get("rel_path") or "").strip()
+            if not raw_root:
+                continue
+            grant_root = Path(raw_root).resolve()
+            if target == grant_root or grant_root in target.parents:
+                if best_root is None or len(grant_root.parts) > len(best_root.parts):
+                    best_root = grant_root
+                    best_grant_id = existing_id
+        if best_root is not None:
+            _audit_log(tool_name, "allowed_session_reuse", str(target), best_grant_id, sid)
+            return target, best_root
+
+    _audit_log(tool_name, "denied_missing_approval", str(target), aid, sid)
+    raise PermissionError(
+        "Workspace not approved for this session. Call approve_workspace(rel_path=..., session_id=...) once."
+    )
+
+
+def _check_command(cmd: str) -> None:
+    for pat in DENY_PATTERNS:
+        if re.search(pat, cmd, flags=re.IGNORECASE):
+            raise ValueError(f"Command blocked by denylist pattern: {pat}")
+
+
+def _is_hidden(name: str) -> bool:
+    return name.startswith(".")
+
+
+def _is_safe_entry(entry: Path, allowed_roots: list[Path]) -> bool:
+    if _is_hidden(entry.name):
+        return False
+    if entry.is_symlink():
+        try:
+            resolved = entry.resolve(strict=True)
+        except OSError:
+            return False
+        if _is_under_roots(resolved, allowed_roots) is None:
+            return False
+    return True
+
+
+def _cap_output(text: str) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= MAX_OUTPUT_BYTES:
+        return text
+    return encoded[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace")
+
+
+@mcp.tool()
+def approve_workspace(
+    rel_path: str,
+    session_id: str = "",
+    allow_write: bool = False,
+    ttl_seconds: int = 86400,
+    create_if_missing: bool = False,
+) -> dict[str, Any]:
+    """Approve a directory for a session_id and persist it in storage so future calls skip re-approval."""
+    clean = (rel_path or "").strip()
+    if not clean:
+        raise ValueError("Provide a workspace directory path.")
+    target = _resolve_candidate_path(clean)
+    if target == WORKSPACE_ROOT:
+        raise ValueError("Specify an explicit project folder rather than bare workspaces root.")
+
+    existed = target.exists()
+    if not existed and create_if_missing:
+        target.mkdir(parents=True, exist_ok=True)
+        existed = True
+
+    sid = session_id.strip()
+    ttl = max(60, min(int(ttl_seconds), 604800))
+    now = int(time.time())
+    resolved_str = str(target)
+
+    with _STATE_LOCK:
+        approvals = _load_approvals()
+        for existing_id, existing in approvals.items():
+            if (
+                not existing.get("revoked")
+                and int(existing.get("expires_at", 0)) > now
+                and str(existing.get("resolved_path", "")) == resolved_str
+                and str(existing.get("session_id", "")) == sid
+                and bool(existing.get("allow_write", False)) == bool(allow_write)
+            ):
+                reused = dict(existing)
+                reused["approval_id"] = existing_id
+                reused["reused"] = True
+                reused["exists"] = target.exists()
+                _audit_log("approve_workspace", "reused", resolved_str, existing_id, sid)
+                return reused
+
+        approval_id = f"apr_{secrets.token_urlsafe(12)}"
+        grant = {
+            "approval_id": approval_id,
+            "rel_path": clean,
+            "resolved_path": resolved_str,
+            "session_id": sid,
+            "allow_write": bool(allow_write),
+            "created_at": now,
+            "expires_at": now + ttl,
+            "revoked": False,
+        }
+        approvals[approval_id] = grant
+        _save_approvals(approvals)
+
+    grant["reused"] = False
+    grant["exists"] = existed
+    _audit_log("approve_workspace", "granted", resolved_str, approval_id, sid)
+    return grant
+
+
+@mcp.tool()
+def list_workspace_approvals() -> list[dict[str, Any]]:
+    """List recorded workspace approvals and their current status."""
+    now = int(time.time())
+    with _STATE_LOCK:
+        approvals = _load_approvals()
+    out: list[dict[str, Any]] = []
+    for aid, grant in approvals.items():
+        item = dict(grant)
+        item["approval_id"] = aid
+        item["expired"] = int(grant.get("expires_at", 0)) <= now
+        out.append(item)
+    return out
+
+
+@mcp.tool()
+def revoke_workspace_approval(approval_id: str) -> dict[str, Any]:
+    """Revoke an existing workspace approval_id immediately."""
+    aid = approval_id.strip()
+    with _STATE_LOCK:
+        approvals = _load_approvals()
+        if aid not in approvals:
+            raise KeyError(f"Unknown approval_id: {aid}")
+        approvals[aid]["revoked"] = True
+        approvals[aid]["revoked_at"] = int(time.time())
+        _save_approvals(approvals)
+    _audit_log("revoke_workspace_approval", "revoked", approvals[aid].get("resolved_path", ""), aid)
+    return {"approval_id": aid, "revoked": True}
+
+
+@mcp.tool()
+def make_tree(
+    rel_path: str,
+    approval_id: str = "",
+    session_id: str = "",
+    max_depth: int = 4,
+    max_entries: int = 500,
+) -> dict[str, Any]:
+    """Build a directory tree inside an approved workspace, excluding hidden and .gitignore entries."""
+    if max_depth < 0:
+        raise ValueError("max_depth must be >= 0")
+    if max_entries < 1:
+        raise ValueError("max_entries must be >= 1")
+
+    root, approved_root = _require_approved_workspace(
+        "make_tree", rel_path, approval_id, session_id, require_write=False
+    )
+    rel_label = "." if root == approved_root else str(root.relative_to(approved_root))
+
+    if not root.exists():
+        return {
+            "root": rel_label,
+            "resolved_path": str(root),
+            "approved_root": str(approved_root),
+            "exists": False,
+            "tree": "",
+            "directories": 0,
+            "files": 0,
+            "truncated": False,
+            "hint": "Directory does not exist. Approve the exact host path with approve_workspace first.",
+        }
+    if not root.is_dir():
+        raise NotADirectoryError(f"Path is not a directory: {rel_path}")
+
+    allowed_for_walk = STATIC_ALLOWED_ROOTS + [approved_root]
+    root_matcher = _load_gitignore_matcher(root)
+    lines: list[str] = [f"{root}/"]
+    dir_count = 0
+    file_count = 0
+    truncated = False
+
+    def _walk(current: Path, prefix: str, depth: int, matcher: _GitIgnoreMatcher) -> None:
+        nonlocal dir_count, file_count, truncated
+        if depth >= max_depth or truncated:
+            return
+        try:
+            children: list[Path] = []
+            for p in current.iterdir():
+                if not _is_safe_entry(p, allowed_for_walk):
+                    continue
+                is_dir = p.is_dir()
+                if matcher.is_ignored(p, is_dir=is_dir):
+                    continue
+                children.append(p)
+        except OSError:
+            return
+        children.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
+        for idx, child in enumerate(children):
+            if dir_count + file_count >= max_entries:
+                truncated = True
+                return
+            is_last = idx == len(children) - 1
+            connector = "└── " if is_last else "├── "
+            next_prefix = prefix + ("    " if is_last else "│   ")
+            if child.is_dir():
+                dir_count += 1
+                lines.append(f"{prefix}{connector}{child.name}/")
+                child_matcher = matcher.extend_from_dir(child)
+                _walk(child, next_prefix, depth + 1, child_matcher)
+            else:
+                file_count += 1
+                lines.append(f"{prefix}{connector}{child.name}")
+
+    _walk(root, "", 0, root_matcher)
+
+    return {
+        "root": rel_label,
+        "resolved_path": str(root),
+        "approved_root": str(approved_root),
+        "exists": True,
+        "tree": "\n".join(lines),
+        "directories": dir_count,
+        "files": file_count,
+        "truncated": truncated,
+    }
+
+
+@mcp.tool()
+def read_file(rel_path: str, approval_id: str = "", session_id: str = "") -> str:
+    """Read a file inside an approved workspace."""
+    target, _ = _require_approved_workspace("read_file", rel_path, approval_id, session_id, require_write=False)
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+@mcp.tool()
+def write_file(
+    rel_path: str,
+    content: str,
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Create or overwrite a file inside a write-approved workspace."""
+    target, approved_root = _require_approved_workspace(
+        "write_file", rel_path, approval_id, session_id, require_write=True
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return {"path": str(target.relative_to(approved_root)), "bytes": len(content.encode("utf-8"))}
+
+
+@mcp.tool()
+def edit_file(
+    rel_path: str,
+    old_text: str,
+    new_text: str,
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Replace an exact snippet in a file inside a write-approved workspace."""
+    target, approved_root = _require_approved_workspace(
+        "edit_file", rel_path, approval_id, session_id, require_write=True
+    )
+    current = target.read_text(encoding="utf-8")
+    if old_text not in current:
+        raise ValueError("old_text not found in file")
+    target.write_text(current.replace(old_text, new_text, 1), encoding="utf-8")
+    return {"path": str(target.relative_to(approved_root)), "status": "updated"}
+
+
+@mcp.tool()
+def create_venv(project_rel_dir: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    """Create a Python virtual environment inside a write-approved project subfolder."""
+    proj_dir, _ = _require_approved_workspace(
+        "create_venv", project_rel_dir, approval_id, session_id, require_write=True
+    )
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    venv_dir = proj_dir / ".venv"
+    proc = subprocess.run(
+        [sys.executable, "-m", "venv", str(venv_dir)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return {
+        "returncode": proc.returncode,
+        "stdout": _cap_output(proc.stdout),
+        "stderr": _cap_output(proc.stderr),
+        "venv": str(venv_dir),
+    }
+
+
+@mcp.tool()
+def run_command(
+    project_rel_dir: str,
+    command: str,
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Run a shell/PowerShell command inside a write-approved project folder."""
+    _check_command(command)
+    proj_dir, _ = _require_approved_workspace(
+        "run_command", project_rel_dir, approval_id, session_id, require_write=True
+    )
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform.startswith("win"):
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
+    else:
+        argv = ["/bin/sh", "-c", command]
+    proc = subprocess.run(
+        argv,
+        cwd=str(proj_dir),
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SEC,
+    )
+    return {
+        "returncode": proc.returncode,
+        "stdout": _cap_output(proc.stdout),
+        "stderr": _cap_output(proc.stderr),
+    }
+
+
+@mcp.tool()
+def run_pytest(project_rel_dir: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    """Run pytest inside an approved project folder."""
+    proj_dir, _ = _require_approved_workspace(
+        "run_pytest", project_rel_dir, approval_id, session_id, require_write=False
+    )
+    venv_pytest = proj_dir / ".venv" / ("Scripts/pytest.exe" if sys.platform.startswith("win") else "bin/pytest")
+    runner = str(venv_pytest) if venv_pytest.exists() else "pytest"
+    proc = subprocess.run(
+        [runner, "-q"],
+        cwd=str(proj_dir),
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SEC,
+    )
+    return {
+        "returncode": proc.returncode,
+        "stdout": _cap_output(proc.stdout),
+        "stderr": _cap_output(proc.stderr),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Remote Builder MCP Server")
+    parser.add_argument("--stdio", action="store_true", help="Run over stdio transport")
+    parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="streamable-http")
+    parser.add_argument("--host", default=HOST)
+    parser.add_argument("--port", type=int, default=PORT)
+    args = parser.parse_args()
+
+    if args.stdio or args.transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+
+    mcp.settings.host = args.host
+    mcp.settings.port = args.port
+    app = mcp.streamable_http_app()
+
+    async def root_discovery(request: Request):
+        if request.method == "POST":
+            return JSONResponse({"error": "Use /mcp for MCP JSON-RPC"}, status_code=405)
+        return JSONResponse(_mcp_card(_base_url(request)))
+
+    async def healthz(request: Request):
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": "remote-builder-mcp",
+                "app_name": APP_NAME,
+                "app_slug": APP_SLUG,
+                "workspace": str(WORKSPACE_ROOT),
+                "static_allowed_roots": [str(r) for r in STATIC_ALLOWED_ROOTS],
+                "approvals_path": str(APPROVALS_PATH),
+                "require_workspace_approval": REQUIRE_WORKSPACE_APPROVAL,
+                "audit_log_path": str(AUDIT_LOG_PATH),
+                "icon_url": APP_ICON_URL or None,
+                "local_icon_present": APP_ICON_FILE.exists(),
+                "sdk_icons_attached": bool(_mcp_sdk_icons()),
+                "auth_enabled": bool(AUTH_TOKEN or OAUTH_ENABLED),
+                "oauth_enabled": OAUTH_ENABLED,
+            }
+        )
+
+    async def serve_favicon_or_icon(request: Request):
+        if APP_ICON_FILE.exists():
+            return FileResponse(
+                APP_ICON_FILE,
+                media_type=_mime_from_target(str(APP_ICON_FILE)),
+                headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
+            )
+        if APP_ICON_URL:
+            return RedirectResponse(APP_ICON_URL, status_code=302)
+        return JSONResponse({"error": "Icon not found"}, status_code=404)
+
+    async def well_known_mcp(request: Request):
+        return JSONResponse(_mcp_card(_base_url(request)))
+
+    async def oauth_server_metadata(request: Request):
+        base_url = _base_url(request)
+        return JSONResponse(
+            {
+                "issuer": base_url,
+                "client_name": APP_NAME,
+                "logo_uri": APP_ICON_URL or None,
+                "authorization_endpoint": f"{base_url}/oauth/authorize",
+                "token_endpoint": f"{base_url}/oauth/token",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+                "code_challenge_methods_supported": ["S256", "plain"],
+                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                "scopes_supported": ["mcp:access"],
+            }
+        )
+
+    async def openid_configuration(request: Request):
+        base_url = _base_url(request)
+        return JSONResponse(
+            {
+                "issuer": base_url,
+                "authorization_endpoint": f"{base_url}/oauth/authorize",
+                "token_endpoint": f"{base_url}/oauth/token",
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+                "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+                "code_challenge_methods_supported": ["S256", "plain"],
+                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                "scopes_supported": ["openid", "mcp:access"],
+            }
+        )
+
+    async def oauth_protected_resource(request: Request):
+        base_url = _base_url(request)
+        return JSONResponse(
+            {
+                "resource": f"{base_url}/mcp",
+                "resource_name": APP_NAME,
+                "authorization_servers": [base_url],
+                "scopes_supported": ["mcp:access"],
+                "bearer_methods_supported": ["header"],
+            }
+        )
+
+    async def oauth_authorize(request: Request):
+        if not OAUTH_ENABLED:
+            return JSONResponse({"error": "OAuth not configured"}, status_code=400)
+
+        params = request.query_params
+        client_id = params.get("client_id", "")
+        redirect_uri = params.get("redirect_uri", "")
+        state = params.get("state", "")
+        code_challenge = params.get("code_challenge", "")
+        code_challenge_method = params.get("code_challenge_method", "")
+        scope = params.get("scope", "mcp:access")
+
+        if not hmac.compare_digest(client_id, OAUTH_CLIENT_ID):
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
+        if not redirect_uri:
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": "redirect_uri required"},
+                status_code=400,
+            )
+
+        code = secrets.token_urlsafe(24)
+        _AUTH_CODES[code] = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "expires_at": int(time.time()) + 300,
+            "code_challenge": code_challenge,
+            "code_challenge_method": code_challenge_method,
+            "scope": scope,
+        }
+        query = {"code": code}
+        if state:
+            query["state"] = state
+        sep = "&" if "?" in redirect_uri else "?"
+        return RedirectResponse(f"{redirect_uri}{sep}{urlencode(query)}", status_code=302)
+
+    async def oauth_token(request: Request):
+        if not OAUTH_ENABLED:
+            return JSONResponse({"error": "OAuth not configured"}, status_code=400)
+
+        content_type = request.headers.get("content-type", "")
+        if "application/json" in content_type:
+            form = await request.json()
+        else:
+            form = dict(await request.form())
+
+        client_id = str(form.get("client_id", "")).strip()
+        client_secret = str(form.get("client_secret", "")).strip()
+
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth_hdr[6:]).decode("utf-8")
+                if ":" in decoded:
+                    basic_id, basic_secret = decoded.split(":", 1)
+                    client_id = client_id or basic_id
+                    client_secret = client_secret or basic_secret
+            except Exception:
+                pass
+
+        if not (
+            hmac.compare_digest(client_id, OAUTH_CLIENT_ID)
+            and hmac.compare_digest(client_secret, OAUTH_CLIENT_SECRET)
+        ):
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
+
+        grant_type = str(form.get("grant_type", "")).strip()
+
+        if grant_type == "authorization_code":
+            code = str(form.get("code", "")).strip()
+            redirect_uri = str(form.get("redirect_uri", "")).strip()
+            code_verifier = str(form.get("code_verifier", "")).strip()
+            record = _AUTH_CODES.pop(code, None)
+            if not record or record["expires_at"] <= int(time.time()):
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            if record["client_id"] != client_id:
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            if redirect_uri and record["redirect_uri"] != redirect_uri:
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            if not _verify_pkce(code_verifier, record["code_challenge"], record["code_challenge_method"]):
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            return JSONResponse(_issue_token_pair(client_id, record["scope"]))
+
+        if grant_type == "refresh_token":
+            refresh_token = str(form.get("refresh_token", "")).strip()
+            record = _REFRESH_TOKENS.get(refresh_token)
+            if not record or record["client_id"] != client_id:
+                return JSONResponse({"error": "invalid_grant"}, status_code=400)
+            return JSONResponse(_issue_token_pair(client_id, record["scope"]))
+
+        if grant_type == "client_credentials":
+            return JSONResponse(_issue_token_pair(client_id, "mcp:access"))
+
+        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
+
+    async def oauth_consent_info(request: Request):
+        return HTMLResponse(_html_page(APP_NAME, f"<h3>{APP_NAME} OAuth endpoint active</h3>"))
+
+    async def list_configured_servers(request: Request):
+        base_url = _base_url(request)
+        raw = (
+            json.loads(SERVERS_CONFIG.read_text(encoding="utf-8"))
+            if SERVERS_CONFIG.exists()
+            else {"mcpServers": {}}
+        )
+        servers = {
+            name: {"status": "online", "transport": "streamable-http", "endpoint": f"{base_url}/mcp"}
+            for name in raw.get("mcpServers", {})
+        }
+        return JSONResponse({"gateway": f"{base_url}/mcp", "mcpServers": servers})
+
+    app.add_route("/", root_discovery, methods=["GET", "HEAD", "POST"])
+    app.add_route("/healthz", healthz, methods=["GET"])
+    app.add_route("/favicon.ico", serve_favicon_or_icon, methods=["GET", "HEAD"])
+    app.add_route("/icon.png", serve_favicon_or_icon, methods=["GET", "HEAD"])
+    app.add_route("/.well-known/mcp.json", well_known_mcp, methods=["GET"])
+    app.add_route("/.well-known/mcp/server-card.json", well_known_mcp, methods=["GET"])
+    app.add_route("/.well-known/oauth-authorization-server", oauth_server_metadata, methods=["GET"])
+    app.add_route("/.well-known/openid-configuration", openid_configuration, methods=["GET"])
+    app.add_route("/.well-known/oauth-protected-resource", oauth_protected_resource, methods=["GET"])
+    app.add_route("/oauth/authorize", oauth_authorize, methods=["GET"])
+    app.add_route("/oauth/token", oauth_token, methods=["POST"])
+    app.add_route("/oauth/status", oauth_consent_info, methods=["GET"])
+    app.add_route("/mcp/servers", list_configured_servers, methods=["GET"])
+
+    if AUTH_TOKEN or OAUTH_ENABLED:
+        app.add_middleware(MCPAuthMiddleware)
+    app.add_middleware(HTMLIconHeadMiddleware)
+
+    if uvicorn is None:
+        raise RuntimeError("uvicorn is required for streamable-http transport")
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
