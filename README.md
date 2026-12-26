@@ -98,6 +98,22 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ---
 
+## Planned Future Update: Companion Browser & Asset Fetcher MCP
+
+A planned companion MCP server (treated as a separate MCP service alongside `remote-builder-mcp`, optionally routed through the shared MCP gateway) will handle browser-assisted asset discovery and verified downloads for project workspaces—such as fetching 3D `.glb`/`.gltf` characters, textures, reference sheets, and SDK archives that cannot be retrieved directly from sandboxed file tools.
+
+### Planned Capabilities
+* **Chrome / Browser Navigation:** Controlled Chrome automation (e.g., Playwright/CDP or an existing authenticated/sandboxed profile) to navigate public asset pages, inspect license/CC0 metadata, and capture download URLs.
+* **Project Asset Downloader:** Stage downloaded files directly into an approved target workspace (for example, `assets/character.glb`, textures, or fonts) with SHA-256 verification, MIME/extension checks, and size limits.
+* **Session & Provenance Logging:** Record source URLs, license notes, and destination paths alongside `logs/audit.jsonl` so generated projects keep reproducible asset manifests.
+
+### Proposed Security & Architecture Guardrails
+* **Separate Trust Boundary:** Keep browser/network egress in its own MCP server process rather than expanding `run_command` or `write_file` with unrestricted internet scraping.
+* **Domain Allowlists & SSRF Blocks:** Restrict fetches to approved asset hosts/CDNs, block private/loopback IP ranges, and require human confirmation for authenticated sessions or binary drops.
+* **Workspace Approval Gating:** Require an active workspace approval grant (and write permission) before writing downloaded assets into a project directory.
+
+---
+
 ## Quickstart
 
 ### 1. Prerequisites
