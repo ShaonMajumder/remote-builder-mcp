@@ -30,8 +30,18 @@ if "!TUNNEL_TOKEN!"=="" (
 set "CLOUDFLARE_EXE=cloudflared.exe"
 if exist "C:\Program Files\cloudflared\cloudflared.exe" set "CLOUDFLARE_EXE=C:\Program Files\cloudflared\cloudflared.exe"
 
+set "LOG_DIR=%~dp0logs"
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
+
+set "STAMP="
+for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "STAMP=%%I"
+if "!STAMP!"=="" set "STAMP=run"
+
+set "LOG_FILE=%LOG_DIR%\cloudflared-!STAMP!.log"
+echo [INFO] Logging cloudflared output to "%LOG_FILE%" 1>&2
+
 set "TUNNEL_TOKEN=!TUNNEL_TOKEN!"
-"%CLOUDFLARE_EXE%" tunnel run
+"%CLOUDFLARE_EXE%" tunnel --logfile "%LOG_FILE%" --loglevel info run
 set "RC=%ERRORLEVEL%"
 set "TUNNEL_TOKEN="
 exit /b %RC%
