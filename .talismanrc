@@ -6,7 +6,9 @@ fileignoreconfig:
 - filename: rotate_token.py
   checksum: c2a546d15af0b8d257d9eff46f77f84d60fa69026c9dd3509ffcecfe1debc77f
 - filename: server.py
-  checksum: 989c02596e6e5e8a1bac1dff7184e0ceb12d9dc312ebe4d309f7aeeb9053b728
+  checksum: 178ec8562eecf90a22a008fcca65592befc7b5ab9d237e57f8ffad047cd08363
+- filename: tray_dashboard.py
+  checksum: e41561c86ff53f59cda57d75a88ca5fcfc43b29907f674a367719da3e940bc70
 - filename: .env.example
   checksum: 15fd6fcc5d0df8cba9a3855cc08a370dc6699dd190379eed9bfb9ecd1fcdcca3
 version: "1.0"

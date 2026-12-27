@@ -4,6 +4,9 @@ cd /d "%~dp0"
 
 set "MCP_BAT=%~dp0start-mcp.bat"
 set "TUNNEL_BAT=%~dp0run-tunnel.bat"
+set "TRAY_SCRIPT=%~dp0tray_dashboard.py"
+set "VENV_PY=%~dp0.venv\Scripts\pythonw.exe"
+if not exist "%VENV_PY%" set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 set "ENV_FILE=%~dp0.env"
 
 if not exist "%MCP_BAT%" (
@@ -34,6 +37,11 @@ if exist "%ENV_FILE%" (
     )
 )
 
+if exist "%TRAY_SCRIPT%" (
+    echo [START] Launching Tray Guard Dashboard...
+    start "" "%VENV_PY%" "%TRAY_SCRIPT%"
+)
+
 echo [START] Launching MCP server window (port !MCP_PORT!)...
 start "RemoteBuilderMCP" /D "%~dp0" cmd /k call "%MCP_BAT%" %*
 
@@ -43,5 +51,5 @@ timeout /t 2 /nobreak >nul
 echo [START] Launching Cloudflare Tunnel window...
 start "RemoteBuilderTunnel" /D "%~dp0" cmd /k call "%TUNNEL_BAT%"
 
-echo [OK] Both windows started. Close either window to stop that service.
+echo [OK] Tray dashboard, MCP server, and tunnel started.
 exit /b 0

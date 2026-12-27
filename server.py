@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -95,6 +96,11 @@ AUDIT_LOG_PATH = (
     Path(AUDIT_LOG_RAW) if Path(AUDIT_LOG_RAW).is_absolute() else (BASE_DIR / AUDIT_LOG_RAW)
 ).resolve()
 
+DB_RAW = os.environ.get("BUILDER_DB_PATH", str(BASE_DIR / "logs" / "builder_guard.db")).strip()
+DB_PATH = (
+    Path(DB_RAW) if Path(DB_RAW).is_absolute() else (BASE_DIR / DB_RAW)
+).resolve()
+
 APPROVALS_RAW = os.environ.get(
     "BUILDER_APPROVALS_PATH", str(BASE_DIR / "logs" / "approved_workspaces.json")
 ).strip()
@@ -155,11 +161,117 @@ DENY_PATTERNS = [
 ]
 
 _STATE_LOCK = threading.Lock()
+_DB_READY = False
 
 # Ephemeral in-memory OAuth stores (for personal/local testing only)
 _AUTH_CODES: dict[str, dict[str, Any]] = {}
 _ACCESS_TOKENS: dict[str, dict[str, Any]] = {}
 _REFRESH_TOKENS: dict[str, dict[str, Any]] = {}
+
+
+def _connect_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _init_db_locked() -> None:
+    global _DB_READY
+    if _DB_READY and DB_PATH.exists():
+        return
+    with _connect_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS workspace_approvals (
+                approval_id   TEXT PRIMARY KEY,
+                rel_path      TEXT NOT NULL,
+                resolved_path TEXT NOT NULL,
+                session_id    TEXT NOT NULL DEFAULT '',
+                allow_write   INTEGER NOT NULL DEFAULT 0,
+                created_at    INTEGER NOT NULL,
+                expires_at    INTEGER NOT NULL,
+                revoked       INTEGER NOT NULL DEFAULT 0,
+                revoked_at    INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_approvals_session
+                ON workspace_approvals(session_id, revoked, expires_at);
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts          INTEGER NOT NULL,
+                tool        TEXT NOT NULL,
+                decision    TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                approval_id TEXT NOT NULL DEFAULT '',
+                session_id  TEXT NOT NULL DEFAULT '',
+                detail      TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS guard_settings (
+                key        TEXT PRIMARY KEY,
+                value      TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO guard_settings(key, value, updated_at)
+            VALUES ('write_lock', '0', 0);
+            """
+        )
+
+        # One-time migration from legacy JSON file if DB has no approvals yet
+        count = conn.execute("SELECT COUNT(*) AS c FROM workspace_approvals").fetchone()["c"]
+        if count == 0 and APPROVALS_PATH.exists():
+            try:
+                legacy = json.loads(APPROVALS_PATH.read_text(encoding="utf-8"))
+                if isinstance(legacy, dict):
+                    conn.execute("BEGIN IMMEDIATE")
+                    for aid, grant in legacy.items():
+                        if not isinstance(grant, dict):
+                            continue
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO workspace_approvals(
+                                approval_id, rel_path, resolved_path, session_id,
+                                allow_write, created_at, expires_at, revoked, revoked_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(grant.get("approval_id") or aid),
+                                str(grant.get("rel_path") or ""),
+                                str(grant.get("resolved_path") or grant.get("rel_path") or ""),
+                                str(grant.get("session_id") or ""),
+                                1 if grant.get("allow_write") else 0,
+                                int(grant.get("created_at") or time.time()),
+                                int(grant.get("expires_at") or time.time()),
+                                1 if grant.get("revoked") else 0,
+                                grant.get("revoked_at"),
+                            ),
+                        )
+                    conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+    _DB_READY = True
+
+
+def _ensure_db() -> None:
+    with _STATE_LOCK:
+        _init_db_locked()
+
+
+def _is_write_locked() -> bool:
+    _ensure_db()
+    with _connect_db() as conn:
+        row = conn.execute(
+            "SELECT value FROM guard_settings WHERE key = 'write_lock'"
+        ).fetchone()
+        return bool(row and str(row["value"]).strip() in ("1", "true", "yes", "on"))
 
 
 def _allowed_redirect_uris() -> set[str]:
@@ -309,17 +421,31 @@ def _audit_log(
     session_id: str = "",
     detail: str = "",
 ) -> None:
+    ts = int(time.time())
+    record = {
+        "ts": ts,
+        "tool": tool,
+        "decision": decision,
+        "target_path": target_path,
+        "approval_id": approval_id,
+        "session_id": session_id,
+        "detail": detail,
+    }
+    try:
+        _ensure_db()
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_events(ts, tool, decision, target_path, approval_id, session_id, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ts, tool, decision, target_path, approval_id, session_id, detail),
+            )
+    except Exception:
+        pass
+
     try:
         AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "ts": int(time.time()),
-            "tool": tool,
-            "decision": decision,
-            "target_path": target_path,
-            "approval_id": approval_id,
-            "session_id": session_id,
-            "detail": detail,
-        }
         with _STATE_LOCK:
             with AUDIT_LOG_PATH.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=True) + "\n")
@@ -327,21 +453,25 @@ def _audit_log(
         pass
 
 
+def _row_to_grant(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "approval_id": row["approval_id"],
+        "rel_path": row["rel_path"],
+        "resolved_path": row["resolved_path"],
+        "session_id": row["session_id"],
+        "allow_write": bool(row["allow_write"]),
+        "created_at": int(row["created_at"]),
+        "expires_at": int(row["expires_at"]),
+        "revoked": bool(row["revoked"]),
+        "revoked_at": row["revoked_at"],
+    }
+
+
 def _load_approvals() -> dict[str, dict[str, Any]]:
-    if not APPROVALS_PATH.exists():
-        return {}
-    try:
-        data = json.loads(APPROVALS_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_approvals(approvals: dict[str, dict[str, Any]]) -> None:
-    APPROVALS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = APPROVALS_PATH.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(approvals, indent=2), encoding="utf-8")
-    tmp_path.replace(APPROVALS_PATH)
+    _ensure_db()
+    with _connect_db() as conn:
+        rows = conn.execute("SELECT * FROM workspace_approvals ORDER BY created_at DESC").fetchall()
+    return {r["approval_id"]: _row_to_grant(r) for r in rows}
 
 
 def _get_session_approved_roots(approvals: dict[str, dict[str, Any]], session_id: str, now: int) -> list[Path]:
@@ -525,7 +655,7 @@ def _mcp_card(base_url: str) -> dict[str, Any]:
         "name": APP_SLUG,
         "title": APP_NAME,
         "description": APP_DESCRIPTION,
-        "version": "1.4.0",
+        "version": "1.5.0",
         "remotes": [{"type": "streamable-http", "url": f"{base_url}/mcp"}],
         "oauth": {
             "authorization_server": f"{base_url}/.well-known/oauth-authorization-server",
@@ -666,10 +796,14 @@ def _require_approved_workspace(
     session_id: str = "",
     require_write: bool = False,
 ) -> tuple[Path, Path]:
-    """Verify session/approval grant dynamically from storage and return (target, approved_root)."""
+    """Verify session/approval grant from SQLite and return (target, approved_root)."""
     now = int(time.time())
-    with _STATE_LOCK:
-        approvals = _load_approvals()
+    approvals = _load_approvals()
+
+    if require_write and _is_write_locked():
+        target = _resolve_candidate_path(path_input)
+        _audit_log(tool_name, "denied_write_lock", str(target), approval_id, session_id, "write_lock=1")
+        raise PermissionError("Write/execution operations are paused by the tray dashboard kill-switch.")
 
     if not REQUIRE_WORKSPACE_APPROVAL:
         target = _resolve_candidate_path(path_input)
@@ -824,7 +958,7 @@ def approve_workspace(
     ttl_seconds: int = 86400,
     create_if_missing: bool = False,
 ) -> dict[str, Any]:
-    """Approve a directory for a session_id and persist it in storage so future calls skip re-approval."""
+    """Approve a directory for a session_id and persist it in SQLite so future calls skip re-approval."""
     clean = (rel_path or "").strip()
     if not clean:
         raise ValueError("Provide a workspace directory path.")
@@ -841,50 +975,63 @@ def approve_workspace(
     ttl = max(60, min(int(ttl_seconds), 604800))
     now = int(time.time())
     resolved_str = str(target)
+    write_flag = 1 if allow_write else 0
 
-    with _STATE_LOCK:
-        approvals = _load_approvals()
-        for existing_id, existing in approvals.items():
-            if (
-                not existing.get("revoked")
-                and int(existing.get("expires_at", 0)) > now
-                and str(existing.get("resolved_path", "")) == resolved_str
-                and str(existing.get("session_id", "")) == sid
-                and bool(existing.get("allow_write", False)) == bool(allow_write)
-            ):
-                reused = dict(existing)
-                reused["approval_id"] = existing_id
-                reused["reused"] = True
-                reused["exists"] = target.exists()
-                _audit_log("approve_workspace", "reused", resolved_str, existing_id, sid)
-                return reused
+    _ensure_db()
+    with _connect_db() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM workspace_approvals
+            WHERE revoked = 0
+              AND expires_at > ?
+              AND resolved_path = ?
+              AND session_id = ?
+              AND allow_write = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (now, resolved_str, sid, write_flag),
+        ).fetchone()
+        if row:
+            reused = _row_to_grant(row)
+            reused["reused"] = True
+            reused["exists"] = target.exists()
+            _audit_log("approve_workspace", "reused", resolved_str, row["approval_id"], sid)
+            return reused
 
         approval_id = f"apr_{secrets.token_urlsafe(12)}"
-        grant = {
-            "approval_id": approval_id,
-            "rel_path": clean,
-            "resolved_path": resolved_str,
-            "session_id": sid,
-            "allow_write": bool(allow_write),
-            "created_at": now,
-            "expires_at": now + ttl,
-            "revoked": False,
-        }
-        approvals[approval_id] = grant
-        _save_approvals(approvals)
+        expires_at = now + ttl
+        conn.execute(
+            """
+            INSERT INTO workspace_approvals(
+                approval_id, rel_path, resolved_path, session_id,
+                allow_write, created_at, expires_at, revoked, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)
+            """,
+            (approval_id, clean, resolved_str, sid, write_flag, now, expires_at),
+        )
 
-    grant["reused"] = False
-    grant["exists"] = existed
+    grant = {
+        "approval_id": approval_id,
+        "rel_path": clean,
+        "resolved_path": resolved_str,
+        "session_id": sid,
+        "allow_write": bool(allow_write),
+        "created_at": now,
+        "expires_at": expires_at,
+        "revoked": False,
+        "revoked_at": None,
+        "reused": False,
+        "exists": existed,
+    }
     _audit_log("approve_workspace", "granted", resolved_str, approval_id, sid)
     return grant
 
 
 @mcp.tool()
 def list_workspace_approvals() -> list[dict[str, Any]]:
-    """List recorded workspace approvals and their current status."""
+    """List recorded workspace approvals from SQLite and their current status."""
     now = int(time.time())
-    with _STATE_LOCK:
-        approvals = _load_approvals()
+    approvals = _load_approvals()
     out: list[dict[str, Any]] = []
     for aid, grant in approvals.items():
         item = dict(grant)
@@ -896,16 +1043,23 @@ def list_workspace_approvals() -> list[dict[str, Any]]:
 
 @mcp.tool()
 def revoke_workspace_approval(approval_id: str) -> dict[str, Any]:
-    """Revoke an existing workspace approval_id immediately."""
+    """Revoke an existing workspace approval_id immediately in SQLite."""
     aid = approval_id.strip()
-    with _STATE_LOCK:
-        approvals = _load_approvals()
-        if aid not in approvals:
+    _ensure_db()
+    now = int(time.time())
+    with _connect_db() as conn:
+        row = conn.execute(
+            "SELECT resolved_path FROM workspace_approvals WHERE approval_id = ?",
+            (aid,),
+        ).fetchone()
+        if not row:
             raise KeyError(f"Unknown approval_id: {aid}")
-        approvals[aid]["revoked"] = True
-        approvals[aid]["revoked_at"] = int(time.time())
-        _save_approvals(approvals)
-    _audit_log("revoke_workspace_approval", "revoked", approvals[aid].get("resolved_path", ""), aid)
+        conn.execute(
+            "UPDATE workspace_approvals SET revoked = 1, revoked_at = ? WHERE approval_id = ?",
+            (now, aid),
+        )
+        resolved_path = row["resolved_path"]
+    _audit_log("revoke_workspace_approval", "revoked", resolved_path, aid)
     return {"approval_id": aid, "revoked": True}
 
 
@@ -1267,6 +1421,8 @@ def run_pytest(project_rel_dir: str, approval_id: str = "", session_id: str = ""
 
 
 def main() -> None:
+    _ensure_db()
+
     parser = argparse.ArgumentParser(description="Remote Builder MCP Server")
     parser.add_argument("--stdio", action="store_true", help="Run over stdio transport")
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="streamable-http")
@@ -1296,8 +1452,10 @@ def main() -> None:
                 "app_slug": APP_SLUG,
                 "workspace": str(WORKSPACE_ROOT),
                 "static_allowed_roots": [str(r) for r in STATIC_ALLOWED_ROOTS],
+                "db_path": str(DB_PATH),
                 "approvals_path": str(APPROVALS_PATH),
                 "require_workspace_approval": REQUIRE_WORKSPACE_APPROVAL,
+                "write_lock": _is_write_locked(),
                 "audit_log_path": str(AUDIT_LOG_PATH),
                 "icon_url": APP_ICON_URL or None,
                 "local_icon_present": APP_ICON_FILE.exists(),
