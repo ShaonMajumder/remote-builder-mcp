@@ -75,7 +75,7 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 * **`.gitignore` & Symlink Filtering:** `_GitIgnoreMatcher` evaluates ancestor and nested `.gitignore` rules (including negations, directory-only rules, and `**` globs), always excludes `.git` and hidden entries, and blocks symlinks that escape allowed roots.
 
 ### 4. Command Execution & Audit Trail
-* **Subprocess Guardrails:** `run_command` executes PowerShell on Windows or `/bin/sh` on POSIX inside the approved directory after `_check_command()` regex denylist checks, `COMMAND_TIMEOUT_SEC`, and `_cap_output()` byte truncation.
+* **Subprocess Guardrails:** `run_command` executes PowerShell on Windows or `/bin/sh` on POSIX inside the approved directory after `_check_command()` regex denylist checks, `C:\` drive path/command guardrails (`_is_c_drive_path`, `_is_protected_c_drive_path`, `C_DRIVE_BLOCKED_COMMANDS`), non-blocking Windows alarm alerts (`_trigger_c_drive_alarm`), `COMMAND_TIMEOUT_SEC`, and `_cap_output()` byte truncation.
 * **Virtualenv & Test Runner:** `create_venv` provisions `.venv`; `run_pytest` prefers `.venv`'s `pytest` binary when present.
 * **Audit Logging:** Every approval decision and gated tool call appends a JSON record (`ts`, `tool`, `decision`, `target_path`, `approval_id`, `session_id`, `detail`) to `logs/audit.jsonl`.
 
@@ -114,6 +114,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `make_tree` | Approved workspace (read) | Bounded tree excluding hidden, escaping symlinks, and `.gitignore` matches |
 | `search_files` | Approved workspace (read) | Search filenames or UTF-8 content respecting `.gitignore` |
 | `read_file` | Approved workspace (read) | Read UTF-8 file contents |
+| `capture_window_screenshot` | Approved / write-approved workspace | Enumerate open GUI windows or capture a window PNG screenshot |
 | `write_file` | Write-approved workspace | Create or overwrite a file |
 | `create_directory` | Write-approved workspace | Create a directory (`mkdir`) with optional parent creation |
 | `edit_file` | Write-approved workspace | Replace the first exact text snippet match |
@@ -130,6 +131,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 * **Bind to Loopback:** Keep `BUILDER_MCP_HOST=127.0.0.1` and terminate TLS through Cloudflare Tunnel with Bearer/OAuth enabled.
 * **Ephemeral OAuth Stores:** `_AUTH_CODES`, `_ACCESS_TOKENS`, and `_REFRESH_TOKENS` live in memory in `server.py`, so server restarts invalidate active OAuth tokens.
+* **IDE Disambiguation:** Always use **Antigravity IDE** (`antigravity-ide.cmd`, not the `antigravity` CLI/alias) when opening workspaces or referencing the editor in demos and docs.
 * **Start Commands:**
   ```bat
   start-mcp.bat          rem Streamable HTTP on 127.0.0.1:8000
@@ -149,4 +151,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ## Next Demo Topic
 
-* **Next Demo:** Live **Guard & Tray Dashboard + `mcp-fleet-gateway` multi-server routing** — walking through SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation / write-lock controls, and unifying `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+* **Next Demo: In-MCP `C:\` Drive Command Guardrails & Alarm Demo** — Live walkthrough of `remote-builder-mcp` enforcing its own `C:\` command policy before subprocess launch:
+  * **Guard & Tray Dashboard + `mcp-fleet-gateway`:** SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation / write-lock controls, and unifying `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+  * **New Tools & Session Refresh:** Demonstrating `create_directory` (`mkdir`) and `capture_window_screenshot` (window enumeration, `PrintWindow` capture, and server restart/refresh so live MCP clients expose newly added tools).
+  * **`C:\` Drive Guardrails & Audible Alarm:** Blocking `C:\` root and protected system paths (`Windows`, `Program Files`, `ProgramData\Microsoft`, `Recovery`, `Boot`), rejecting destructive/reboot commands (`Restart-Computer`, `Stop-Computer`, `shutdown`, `bcdedit`, `diskpart`, `format`, `vssadmin delete`, `wbadmin`, `cipher /w`, privileged `reg`, recursive `Remove-Item`), firing the background Windows beep + `Alarm01.wav` alert, and recording `alarm_c_drive_attempt` / `denied_guardrail` in `logs/audit.jsonl` (noting that upstream host brokers such as `guardian_agent_3p_mcp_sensitive_info_policy` can still reject calls before `server.py` executes).
