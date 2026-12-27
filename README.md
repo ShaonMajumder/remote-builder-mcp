@@ -88,6 +88,8 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 ├── .env                          # Local runtime & tunnel config (gitignored)
 ├── .gitignore                    # Repo ignore rules
 ├── 2026-12-27_06-39.png          # Reference capture / screenshot
+├── screenshots/
+│   └── 2026-12-28_02-12.png      # Guard & Tray Dashboard audit capture (save manually)
 ├── README.md                     # Architecture & operational documentation
 ├── requirements.txt              # Python dependencies (mcp, starlette, uvicorn)
 ├── rotate_token.py               # Atomic .env secret/token rotation helper
@@ -113,6 +115,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `search_files` | Approved workspace (read) | Search filenames or UTF-8 content respecting `.gitignore` |
 | `read_file` | Approved workspace (read) | Read UTF-8 file contents |
 | `write_file` | Write-approved workspace | Create or overwrite a file |
+| `create_directory` | Write-approved workspace | Create a directory (`mkdir`) with optional parent creation |
 | `edit_file` | Write-approved workspace | Replace the first exact text snippet match |
 | `apply_unified_diff` | Write-approved workspace | Apply multi-hunk unified diffs with newline preservation |
 | `rename_path` | Write-approved workspace | Move or rename a file or directory |
@@ -133,3 +136,17 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
   start-mcp.bat stdio    rem Local stdio transport
   run-tunnel.bat         rem Cloudflare Tunnel
   ```
+
+---
+
+## Live Guard & Tray Dashboard Capture
+
+![Robist Remote Builder — Guard & Tray Dashboard (2026-12-28 02:12)](./screenshots/2026-12-28_02-12.png)
+
+* **Captured State:** Server `ONLINE`, `Active Grants: 4`, `Denials(5m): 0`, `Lock: OFF`, showing live `allowed_by_id` audit entries across `edit_file`, `make_tree`, `read_file`, and `search_files` on `E:\localAI\agents\mcp_tools\test`.
+
+---
+
+## Next Demo Topic
+
+* **Next Demo:** Live **Guard & Tray Dashboard + `mcp-fleet-gateway` multi-server routing** — walking through SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation / write-lock controls, and unifying `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.

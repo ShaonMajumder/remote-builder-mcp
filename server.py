@@ -1232,6 +1232,31 @@ def read_file(rel_path: str, approval_id: str = "", session_id: str = "") -> str
 
 
 @mcp.tool()
+def create_directory(
+    rel_path: str,
+    approval_id: str = "",
+    session_id: str = "",
+    parents: bool = True,
+) -> dict[str, Any]:
+    """Create a directory (mkdir) inside a write-approved workspace."""
+    target, approved_root = _require_approved_workspace(
+        "create_directory", rel_path, approval_id, session_id, require_write=True
+    )
+    if target == WORKSPACE_ROOT:
+        raise PermissionError("Refusing to create directories at bare workspaces root.")
+    if target.exists() and not target.is_dir():
+        raise FileExistsError(f"A non-directory already exists at: {rel_path}")
+    target.mkdir(parents=bool(parents), exist_ok=True)
+    rel_label = "." if target == approved_root else str(target.relative_to(approved_root))
+    return {
+        "path": rel_label,
+        "resolved_path": str(target),
+        "status": "created",
+        "parents": bool(parents),
+    }
+
+
+@mcp.tool()
 def write_file(
     rel_path: str,
     content: str,
