@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -198,7 +199,6 @@ class _GitIgnoreMatcher:
         if not line or line.lstrip().startswith("#"):
             return None
 
-        # Strip trailing unescaped spaces
         while line.endswith(" ") and not line.endswith("\\ "):
             line = line[:-1]
         line = line.replace("\\ ", " ")
@@ -236,7 +236,6 @@ class _GitIgnoreMatcher:
     def _match_pattern(pattern: str, candidate: str) -> bool:
         if "**" not in pattern:
             return fnmatch.fnmatchcase(candidate, pattern)
-        # Convert gitignore ** globs to regex
         parts = pattern.split("**")
         regex_parts: list[str] = ["^"]
         for i, part in enumerate(parts):
@@ -514,7 +513,7 @@ def _mcp_card(base_url: str) -> dict[str, Any]:
         "name": APP_SLUG,
         "title": APP_NAME,
         "description": APP_DESCRIPTION,
-        "version": "1.3.0",
+        "version": "1.4.0",
         "remotes": [{"type": "streamable-http", "url": f"{base_url}/mcp"}],
         "oauth": {
             "authorization_server": f"{base_url}/.well-known/oauth-authorization-server",
@@ -744,6 +743,58 @@ def _cap_output(text: str) -> str:
     return encoded[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace")
 
 
+def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> list[str]:
+    """Apply a standard unified diff (single or multi-hunk) to a list of lines."""
+    lines = diff_text.splitlines()
+    idx = 0
+    # Skip optional --- / +++ headers
+    while idx < len(lines) and (lines[idx].startswith("--- ") or lines[idx].startswith("+++ ")):
+        idx += 1
+
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    result: list[str] = []
+    cursor = 0
+
+    while idx < len(lines):
+        header = lines[idx]
+        match = hunk_re.match(header)
+        if not match:
+            idx += 1
+            continue
+
+        orig_start = max(0, int(match.group(1)) - 1)
+        if orig_start < cursor:
+            raise ValueError(f"Overlapping or unsorted hunk at line {match.group(1)}")
+        result.extend(original_lines[cursor:orig_start])
+        cursor = orig_start
+        idx += 1
+
+        while idx < len(lines) and not lines[idx].startswith("@@ "):
+            dline = lines[idx]
+            if dline.startswith("\\"):
+                idx += 1
+                continue
+            if dline.startswith("-"):
+                expected = dline[1:]
+                if cursor >= len(original_lines) or original_lines[cursor] != expected:
+                    raise ValueError(f"Diff context mismatch on removal at line {cursor + 1}")
+                cursor += 1
+            elif dline.startswith("+"):
+                result.append(dline[1:])
+            elif dline.startswith(" "):
+                expected = dline[1:]
+                if cursor >= len(original_lines) or original_lines[cursor] != expected:
+                    raise ValueError(f"Diff context mismatch on context at line {cursor + 1}")
+                result.append(original_lines[cursor])
+                cursor += 1
+            else:
+                raise ValueError(f"Invalid unified diff line: {dline}")
+            idx += 1
+
+    result.extend(original_lines[cursor:])
+    return result
+
+
 @mcp.tool()
 def approve_workspace(
     rel_path: str,
@@ -925,6 +976,80 @@ def make_tree(
 
 
 @mcp.tool()
+def search_files(
+    rel_path: str,
+    query: str,
+    approval_id: str = "",
+    session_id: str = "",
+    mode: str = "content",
+    max_results: int = 100,
+) -> dict[str, Any]:
+    """Search filenames or UTF-8 text inside an approved workspace (respecting .gitignore)."""
+    if not query:
+        raise ValueError("query cannot be empty")
+    if mode not in ("content", "name"):
+        raise ValueError("mode must be 'content' or 'name'")
+    max_results = max(1, min(int(max_results), 500))
+
+    root, approved_root = _require_approved_workspace(
+        "search_files", rel_path, approval_id, session_id, require_write=False
+    )
+    if not root.exists() or not root.is_dir():
+        raise NotADirectoryError(f"Path is not a directory: {rel_path}")
+
+    allowed_for_walk = STATIC_ALLOWED_ROOTS + [approved_root]
+    root_matcher = _load_gitignore_matcher(root)
+    matches: list[dict[str, Any]] = []
+    truncated = False
+
+    def _walk(current: Path, matcher: _GitIgnoreMatcher) -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            if truncated:
+                return
+            if not _is_safe_entry(entry, allowed_for_walk):
+                continue
+            is_dir = entry.is_dir()
+            if matcher.is_ignored(entry, is_dir=is_dir):
+                continue
+            rel = entry.relative_to(approved_root).as_posix() if (entry == approved_root or approved_root in entry.parents) else str(entry)
+            if is_dir:
+                if mode == "name" and query.lower() in entry.name.lower():
+                    matches.append({"path": rel + "/", "type": "dir"})
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return
+                _walk(entry, matcher.extend_from_dir(entry))
+            else:
+                if mode == "name":
+                    if query.lower() in entry.name.lower():
+                        matches.append({"path": rel, "type": "file"})
+                        if len(matches) >= max_results:
+                            truncated = True
+                            return
+                else:
+                    try:
+                        text = entry.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    for line_no, line in enumerate(text.splitlines(), start=1):
+                        if query in line:
+                            matches.append({"path": rel, "line": line_no, "text": line[:300]})
+                            if len(matches) >= max_results:
+                                truncated = True
+                                return
+
+    _walk(root, root_matcher)
+    return {"root": str(root), "mode": mode, "query": query, "matches": matches, "truncated": truncated}
+
+
+@mcp.tool()
 def read_file(rel_path: str, approval_id: str = "", session_id: str = "") -> str:
     """Read a file inside an approved workspace."""
     target, _ = _require_approved_workspace("read_file", rel_path, approval_id, session_id, require_write=False)
@@ -964,6 +1089,85 @@ def edit_file(
         raise ValueError("old_text not found in file")
     target.write_text(current.replace(old_text, new_text, 1), encoding="utf-8")
     return {"path": str(target.relative_to(approved_root)), "status": "updated"}
+
+
+@mcp.tool()
+def apply_unified_diff(
+    rel_path: str,
+    unified_diff: str,
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Apply a unified diff patch to a file inside a write-approved workspace."""
+    target, approved_root = _require_approved_workspace(
+        "apply_unified_diff", rel_path, approval_id, session_id, require_write=True
+    )
+    if not target.exists():
+        raise FileNotFoundError(f"File not found: {rel_path}")
+    original_raw = target.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in original_raw else "\n"
+    patched_lines = _apply_unified_diff_to_lines(original_raw.splitlines(), unified_diff)
+    patched_text = newline.join(patched_lines) + (newline if original_raw.endswith(("\n", "\r\n")) else "")
+    target.write_text(patched_text, encoding="utf-8")
+    return {"path": str(target.relative_to(approved_root)), "status": "patched", "lines": len(patched_lines)}
+
+
+@mcp.tool()
+def rename_path(
+    old_rel_path: str,
+    new_rel_path: str,
+    approval_id: str = "",
+    session_id: str = "",
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Move or rename a file or folder inside a write-approved workspace."""
+    src, approved_root = _require_approved_workspace(
+        "rename_path", old_rel_path, approval_id, session_id, require_write=True
+    )
+    dst, _ = _require_approved_workspace(
+        "rename_path", new_rel_path, approval_id, session_id, require_write=True
+    )
+    if not src.exists():
+        raise FileNotFoundError(f"Source does not exist: {old_rel_path}")
+    if dst.exists() and not overwrite:
+        raise FileExistsError(f"Destination already exists: {new_rel_path}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and overwrite:
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    shutil.move(str(src), str(dst))
+    return {
+        "from": str(src.relative_to(approved_root)),
+        "to": str(dst.relative_to(approved_root)),
+        "status": "moved",
+    }
+
+
+@mcp.tool()
+def delete_file(
+    rel_path: str,
+    approval_id: str = "",
+    session_id: str = "",
+    recursive_dir: bool = False,
+) -> dict[str, Any]:
+    """Delete a file or directory inside a write-approved workspace."""
+    target, approved_root = _require_approved_workspace(
+        "delete_file", rel_path, approval_id, session_id, require_write=True
+    )
+    if target == approved_root or target == WORKSPACE_ROOT:
+        raise PermissionError("Refusing to delete an approved workspace root.")
+    if not target.exists():
+        raise FileNotFoundError(f"Path does not exist: {rel_path}")
+    if target.is_dir():
+        if recursive_dir:
+            shutil.rmtree(target)
+        else:
+            target.rmdir()
+    else:
+        target.unlink()
+    return {"path": str(target.relative_to(approved_root)), "status": "deleted"}
 
 
 @mcp.tool()

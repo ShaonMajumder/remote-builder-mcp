@@ -1,0 +1,12 @@
+fileignoreconfig:
+- filename: run-tunnel.bat
+  checksum: f4187f9ac1461ea749c7a33a16dc7bb57ab55e4d0a46c369082837f592d91b78
+- filename: start-mcp.bat
+  checksum: dc261052c1e203f8ef75688aa3316349d87700ecaa5a87cc0676b3a03234405c
+- filename: rotate_token.py
+  checksum: c2a546d15af0b8d257d9eff46f77f84d60fa69026c9dd3509ffcecfe1debc77f
+- filename: server.py
+  checksum: 989c02596e6e5e8a1bac1dff7184e0ceb12d9dc312ebe4d309f7aeeb9053b728
+- filename: .env.example
+  checksum: 15fd6fcc5d0df8cba9a3855cc08a370dc6699dd190379eed9bfb9ecd1fcdcca3
+version: "1.0"

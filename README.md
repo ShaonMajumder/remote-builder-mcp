@@ -1,63 +1,83 @@
 # Robist Remote Builder MCP
 
-A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlette` / `Uvicorn`) exposed over HTTPS via **Cloudflare Tunnel**, designed around a session-scoped **approved-workspace** security model. File reads, writes, edits, directory trees, virtual environments, PowerShell/CLI commands, and `pytest` runs are gated by persisted workspace approvals and audit logging.
-
----
-
-## Core Design & Guardrails
-
-* **Session-Scoped Workspace Approvals:** Tools such as `make_tree`, `read_file`, `write_file`, `edit_file`, `create_venv`, `run_command`, and `run_pytest` check persisted grants in `logs/approved_workspaces.json` (unless `BUILDER_REQUIRE_APPROVAL=false`).
-* **`.gitignore` + Hidden + Symlink Filtering:** `make_tree` skips hidden entries (including `.git`), ignores symlinks that escape allowed roots, and applies ancestor/nested `.gitignore` rules (including negations and directory-only rules).
-* **Command Denylist & Output Caps:** `run_command` blocks high-risk patterns (`rm -rf /`, `format`, `diskpart`, `shutdown`, `Invoke-WebRequest | iex`), enforces timeouts, and caps output bytes.
-* **Auth & OAuth 2.1 / PKCE:** Supports static Bearer tokens (`MCP_AUTH_TOKEN`) and OAuth 2.1 endpoints (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`, `/oauth/authorize`, `/oauth/token`).
-* **Audit Trail:** Records tool decisions, target paths, approval IDs, and session IDs to `logs/audit.jsonl`.
-
----
-
-## Important Caveats & Gemini Web Connector Gates
-
-1. **Account & Rollout Gates:** Custom MCP connectors on Gemini web depend on account eligibility, feature flags, and workspace admin policies.
-2. **Activity & Privacy Settings:** Keep required Gemini Apps Activity and connector permissions enabled if prompted.
-3. **Multiple Permission Prompts in One Turn:** Gemini web prompts per tool invocation unless **Always allow** is chosen, and models may occasionally call `list_workspace_approvals` or invoke `make_tree` more than once when reconciling session/approval state.
-4. **Never Expose Raw Localhost Without Auth:** Bind Uvicorn to `127.0.0.1` and terminate TLS through an authenticated tunnel (Cloudflare Tunnel + Bearer/OAuth + Access).
+A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlette` / `Uvicorn`) exposed over HTTPS via **Cloudflare Tunnel**, built around a session-scoped **approved-workspace** security model. File discovery, reads, writes, diffs, renames, deletions, virtual environments, PowerShell/shell commands, and `pytest` runs are gated by persisted workspace approvals, transport security, and append-only audit logging.
 
 ---
 
 ## Architecture Overview
 
 ```text
-+-------------------------------------------------------------------+
-|                        Gemini Web (Browser)                       |
-|  - Prompts user for project spec & reviews tool confirmations     |
-|  - Connects via HTTPS Streamable HTTP / MCP Client                |
-+---------------------------------+---------------------------------+
-                                  |  HTTPS (TLS 1.3 + Auth)
-                                  v
-+-------------------------------------------------------------------+
-|                  Cloudflare Tunnel (cloudflared)                  |
-|  - Public endpoint: https://builder-mcp.robist.com/mcp            |
-|  - Optional Cloudflare Access / WAF rate limiting                 |
-+---------------------------------+---------------------------------+
-                                  |  127.0.0.1:8000
-                                  v
-+-------------------------------------------------------------------+
-|             Remote Builder MCP (FastMCP + Starlette)              |
-|  +------------------+  +-------------------+  +----------------+  |
-|  | Auth & OAuth 2.1 |  | Workspace Gate    |  | Audit Logger   |  |
-|  | (Bearer / PKCE)  |  | (approved_ws.json)|  | (audit.jsonl)  |  |
-|  +--------+---------+  +---------+---------+  +-------+--------+  |
-|           |                      |                    |           |
-|           v                      v                    v           |
-|  +-------------------------------------------------------------+  |
-|  |         Workspace Sandbox & Tool Runner                     |  |
-|  |  Default root: E:\localAI\agents\mcp_tools\...\workspaces |  |
-|  |  - approve_workspace, list_workspace_approvals, revoke...   |  |
-|  |  - make_tree (.gitignore + hidden + symlink guard)           |  |
-|  |  - read_file, write_file, edit_file                         |  |
-|  |  - create_venv, run_command, run_pytest                     |  |
-|  +-------------------------------------------------------------+  |
-+-------------------------------------------------------------------+
++-----------------------------------------------------------------------+
+|                        MCP Client (Gemini Web / IDE)                  |
+|  - Reviews tool confirmations & passes session_id / approval_id       |
+|  - Connects via Streamable HTTP (/mcp) or local stdio                 |
++-----------------------------------+-----------------------------------+
+                                    |  HTTPS (TLS 1.3 + Bearer / OAuth)
+                                    v
++-----------------------------------------------------------------------+
+|                  Cloudflare Tunnel (cloudflared)                      |
+|  - Public endpoint: https://builder-mcp.robist.com/mcp                |
+|  - Optional Cloudflare Access / WAF rate limiting                     |
++-----------------------------------+-----------------------------------+
+                                    |  127.0.0.1:8000
+                                    v
++-----------------------------------------------------------------------+
+|             Remote Builder MCP (server.py: FastMCP + Starlette)       |
+|                                                                       |
+|  [Middleware & Discovery Layer]                                       |
+|   - HTMLIconHeadMiddleware (injects /icon.png link in HTML)           |
+|   - MCPAuthMiddleware (Bearer token + OAuth 2.1/PKCE on /mcp)         |
+|   - Discovery & Health: /, /healthz, /mcp/servers, /icon.png          |
+|   - OAuth 2.1 Metadata & Endpoints: /.well-known/*, /oauth/*          |
+|                                                                       |
+|  [Policy & Security Gate Layer]                                       |
+|   - TransportSecuritySettings (DNS rebinding host/origin allowlist)   |
+|   - _require_approved_workspace (TTL, revoke, session_id, allow_write)  |
+|   - _check_command (regex denylist + timeout + output byte cap)       |
+|   - _GitIgnoreMatcher & _is_safe_entry (hidden, .git, symlink guard)  |
+|   - _audit_log (thread-safe JSONL writes to logs/audit.jsonl)         |
+|                                                                       |
+|  [MCP Tool Surface (14 Tools)]                                        |
+|   - Approvals: approve_workspace, list_workspace_approvals,           |
+|     revoke_workspace_approval                                         |
+|   - Inspection: make_tree, search_files, read_file                    |
+|   - Mutations: write_file, edit_file, apply_unified_diff,             |
+|     rename_path, delete_file                                          |
+|   - Execution: create_venv, run_command, run_pytest                   |
++-----------------------------------+-----------------------------------+
+                                    |
+        +---------------------------+---------------------------+
+        v                                                       v
++--------------------------------+       +-------------------------------+
+| Persisted State & Logs         |       | Target Workspaces             |
+| - logs/approved_workspaces.json|       | - WORKSPACE_ROOT (default)    |
+| - logs/audit.jsonl             |       | - BASE_DIR & EXTRA_ROOTS      |
++--------------------------------+       +-------------------------------+
 ```
+
+---
+
+## Subsystem Breakdown
+
+### 1. Transport & Server Composition (`server.py`)
+* **Dual Transport & Card Version:** Supports `streamable-http` (default, via `mcp.streamable_http_app()` + Uvicorn) and `stdio` (`--stdio` or `--transport stdio`), bumping `_mcp_card()` version to `1.4.0`.
+* **DNS Rebinding Protection:** `_build_transport_security()` restricts `allowed_hosts` and `allowed_origins` to loopback addresses plus any configured `MCP_URL` / `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS`.
+* **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables.
+
+### 2. Auth, Discovery & OAuth 2.1 / PKCE
+* **Static & OAuth Bearer Auth:** `MCPAuthMiddleware` exempts `/`, `/healthz`, `/favicon.ico`, `/icon.png`, `/.well-known/*`, and `/oauth/*`, and enforces `hmac.compare_digest` checks on `MCP_AUTH_TOKEN` or ephemeral in-memory OAuth access tokens.
+* **PKCE & Token Lifecycle:** Supports `authorization_code` (with `S256` and `plain` code challenges), `refresh_token`, and `client_credentials` grants via `/oauth/authorize` and `/oauth/token`.
+* **Metadata & Operational Routes:** Exposes MCP server cards (`/.well-known/mcp.json`, `/.well-known/mcp/server-card.json`), OAuth/OIDC discovery, `/mcp/servers` gateway status, and `/healthz` diagnostics.
+
+### 3. Workspace Approval & Sandbox Gate
+* **Atomic Grant Persistence:** `approve_workspace` writes grants to `logs/approved_workspaces.json` via temp-file replacement under `_STATE_LOCK`, supporting session binding, `allow_write`, TTL clamping (`60s`–`604800s`), reuse of matching active grants, and immediate revocation.
+* **Path & Scope Resolution:** `_resolve_candidate_path()` and `_require_approved_workspace()` validate paths against explicit `approval_id` grants or session-scoped approved roots (preferring the deepest matching root).
+* **`.gitignore` & Symlink Filtering:** `_GitIgnoreMatcher` evaluates ancestor and nested `.gitignore` rules (including negations, directory-only rules, and `**` globs), always excludes `.git` and hidden entries, and blocks symlinks that escape allowed roots.
+
+### 4. Command Execution & Audit Trail
+* **Subprocess Guardrails:** `run_command` executes PowerShell on Windows or `/bin/sh` on POSIX inside the approved directory after `_check_command()` regex denylist checks, `COMMAND_TIMEOUT_SEC`, and `_cap_output()` byte truncation.
+* **Virtualenv & Test Runner:** `create_venv` provisions `.venv`; `run_pytest` prefers `.venv`'s `pytest` binary when present.
+* **Audit Logging:** Every approval decision and gated tool call appends a JSON record (`ts`, `tool`, `decision`, `target_path`, `approval_id`, `session_id`, `detail`) to `logs/audit.jsonl`.
 
 ---
 
@@ -66,14 +86,15 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 ```text
 E:\localAI\agents\mcp_tools\remote-builder-mcp\
 ├── .env                          # Local runtime & tunnel config (gitignored)
-├── .gitignore                    # Ignores workspaces/ (and repo ignore rules)
-├── README.md                     # Updated project documentation
-├── README-initial.md             # Original architecture notes
+├── .gitignore                    # Repo ignore rules
+├── 2026-12-27_06-39.png          # Reference capture / screenshot
+├── README.md                     # Architecture & operational documentation
 ├── requirements.txt              # Python dependencies (mcp, starlette, uvicorn)
 ├── rotate_token.py               # Atomic .env secret/token rotation helper
 ├── run-tunnel.bat                # Windows Cloudflare Tunnel launcher
-├── server.py                     # FastMCP + Starlette + Uvicorn entrypoint
+├── server.py                     # FastMCP + Starlette + OAuth + tools entrypoint
 ├── start-mcp.bat                 # Windows launcher (.venv, deps, .env, HTTP/stdio)
+├── youtube.md                    # Demo / video notes
 └── logs/
     ├── approved_workspaces.json  # Persisted workspace approval grants
     └── audit.jsonl               # Append-only tool & approval audit log
@@ -81,82 +102,34 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ---
 
-## Tool Specifications
+## MCP Tool Surface
 
-| Tool Name | Status | Scope / Gate | Purpose |
-| :--- | :--- | :--- | :--- |
-| `approve_workspace` | Implemented | Session / TTL / write flag | Grant and persist approval for a target directory |
-| `list_workspace_approvals` | Implemented | Read-only | Inspect recorded approvals and expiration status |
-| `revoke_workspace_approval` | Implemented | Approval ID | Immediately revoke an existing approval grant |
-| `make_tree` | Implemented | Approved workspace (read) | Bounded tree excluding hidden, escaping symlinks, and `.gitignore` matches |
-| `read_file` | Implemented | Approved workspace (read) | Read UTF-8 file contents |
-| `write_file` | Implemented | Write-approved workspace | Create or overwrite a file |
-| `edit_file` | Implemented | Write-approved workspace | Replace an exact text snippet in a file |
-| `create_venv` | Implemented | Write-approved folder | Provision `.venv` inside a project folder |
-| `run_command` | Implemented | Write-approved + denylist | Run PowerShell (Windows) or `/bin/sh` with timeout |
-| `run_pytest` | Implemented | Approved folder (read) | Run `pytest -q` using `.venv` if present |
-
----
-
-## Planned Future Update: Companion Browser & Asset Fetcher MCP
-
-A planned companion MCP server (treated as a separate MCP service alongside `remote-builder-mcp`, optionally routed through the shared MCP gateway) will handle browser-assisted asset discovery and verified downloads for project workspaces—such as fetching 3D `.glb`/`.gltf` characters, textures, reference sheets, and SDK archives that cannot be retrieved directly from sandboxed file tools.
-
-### Planned Capabilities
-* **Chrome / Browser Navigation:** Controlled Chrome automation (e.g., Playwright/CDP or an existing authenticated/sandboxed profile) to navigate public asset pages, inspect license/CC0 metadata, and capture download URLs.
-* **Project Asset Downloader:** Stage downloaded files directly into an approved target workspace (for example, `assets/character.glb`, textures, or fonts) with SHA-256 verification, MIME/extension checks, and size limits.
-* **Session & Provenance Logging:** Record source URLs, license notes, and destination paths alongside `logs/audit.jsonl` so generated projects keep reproducible asset manifests.
-
-### Proposed Security & Architecture Guardrails
-* **Separate Trust Boundary:** Keep browser/network egress in its own MCP server process rather than expanding `run_command` or `write_file` with unrestricted internet scraping.
-* **Domain Allowlists & SSRF Blocks:** Restrict fetches to approved asset hosts/CDNs, block private/loopback IP ranges, and require human confirmation for authenticated sessions or binary drops.
-* **Workspace Approval Gating:** Require an active workspace approval grant (and write permission) before writing downloaded assets into a project directory.
+| Tool | Gate | Purpose |
+| :--- | :--- | :--- |
+| `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
+| `list_workspace_approvals` | Read-only | Inspect recorded approvals and expiration status |
+| `revoke_workspace_approval` | Approval ID | Immediately revoke an approval grant |
+| `make_tree` | Approved workspace (read) | Bounded tree excluding hidden, escaping symlinks, and `.gitignore` matches |
+| `search_files` | Approved workspace (read) | Search filenames or UTF-8 content respecting `.gitignore` |
+| `read_file` | Approved workspace (read) | Read UTF-8 file contents |
+| `write_file` | Write-approved workspace | Create or overwrite a file |
+| `edit_file` | Write-approved workspace | Replace the first exact text snippet match |
+| `apply_unified_diff` | Write-approved workspace | Apply multi-hunk unified diffs with newline preservation |
+| `rename_path` | Write-approved workspace | Move or rename a file or directory |
+| `delete_file` | Write-approved workspace | Delete a file or directory (refuses workspace roots) |
+| `create_venv` | Write-approved folder | Provision `.venv` via `sys.executable -m venv` |
+| `run_command` | Write-approved + denylist | Execute PowerShell or `/bin/sh` with timeout and output cap |
+| `run_pytest` | Approved folder (read) | Run `pytest -q` using `.venv` if present |
 
 ---
 
-## Quickstart
+## Operational Caveats & Quickstart
 
-### 1. Prerequisites
-
-* **Python 3.12+** on Windows
-* **Cloudflare Tunnel** (`cloudflared`) routing to `http://127.0.0.1:8000`
-
-### 2. Configure `.env`
-
-Ensure `.env` sets your host, port, workspace root, and credentials:
-
-```env
-BUILDER_MCP_HOST=127.0.0.1
-BUILDER_MCP_PORT=8000
-BUILDER_WORKSPACE_ROOT=E:\localAI\agents\mcp_tools\remote-builder-mcp\workspaces
-BUILDER_AUDIT_LOG_PATH=E:\localAI\agents\mcp_tools\remote-builder-mcp\logs\audit.jsonl
-BUILDER_REQUIRE_APPROVAL=true
-```
-
-### 3. Start the Server & Tunnel
-
-```bat
-rem Streamable HTTP mode (default, for Cloudflare Tunnel / remote MCP)
-start-mcp.bat
-
-rem Stdio mode (for local MCP clients)
-start-mcp.bat stdio
-
-rem Cloudflare Tunnel
-run-tunnel.bat
-```
-
-### 4. Health Check & Connect
-
-* Local health check: `GET http://127.0.0.1:8000/healthz`
-* Connect Gemini web to `https://builder-mcp.robist.com/mcp` and approve your target directory before running file or build tools.
-
----
-
-## Verification Checklist
-
-* \[ \] `make_tree` excludes hidden files, escaping symlinks, and `.gitignore`-matched entries.
-* \[ \] Workspace approvals persist in `logs/approved_workspaces.json` and can be revoked.
-* \[ \] `/healthz` returns `200 OK` with expected paths and auth flags.
-* \[ \] Denied commands do not execute subprocesses.
-* \[ \] `logs/audit.jsonl` captures allow/deny decisions.
+* **Bind to Loopback:** Keep `BUILDER_MCP_HOST=127.0.0.1` and terminate TLS through Cloudflare Tunnel with Bearer/OAuth enabled.
+* **Ephemeral OAuth Stores:** `_AUTH_CODES`, `_ACCESS_TOKENS`, and `_REFRESH_TOKENS` live in memory in `server.py`, so server restarts invalidate active OAuth tokens.
+* **Start Commands:**
+  ```bat
+  start-mcp.bat          rem Streamable HTTP on 127.0.0.1:8000
+  start-mcp.bat stdio    rem Local stdio transport
+  run-tunnel.bat         rem Cloudflare Tunnel
+  ```
