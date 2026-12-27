@@ -9,7 +9,6 @@ from pathlib import Path
 PLACEHOLDER_VALUES = {
     "",
     "replace_with_new_client_secret",
-    "replace_with_new_auth_token",
     "replace_with_tunnel_token",
     "changeme",
     "change_me",

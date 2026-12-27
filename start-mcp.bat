@@ -62,16 +62,18 @@ if exist "%ENV_FILE%" (
         set "KEY=%%~A"
         set "VAL=%%~B"
         if not "!KEY!"=="" (
-            if not defined !KEY! set "!KEY!=!VAL!"
+            if not defined !KEY! (
+                set "!KEY!=!VAL!"
+            )
         )
     )
 )
 
-rem 5. Optional token bootstrapper (only runs if rotate_token.py exists)
+rem 5. Optional OAuth client secret bootstrapper (only runs if rotate_token.py exists)
 if exist "%ROTATE_SCRIPT%" (
-    "%VENV_PY%" "%ROTATE_SCRIPT%" --env-file "%ENV_FILE%" >nul
+    "%VENV_PY%" "%ROTATE_SCRIPT%" --env-file "%ENV_FILE%" --key MCP_OAUTH_CLIENT_SECRET >nul
     if errorlevel 1 (
-        echo [ERROR] Failed to initialize MCP_AUTH_TOKEN in .env. 1>&2
+        echo [ERROR] Failed to initialize MCP_OAUTH_CLIENT_SECRET in .env. 1>&2
         exit /b 1
     )
 )

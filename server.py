@@ -113,9 +113,9 @@ COMMAND_TIMEOUT_SEC = int(os.environ.get("BUILDER_COMMAND_TIMEOUT_SEC", "180"))
 
 SERVERS_CONFIG = BASE_DIR / "mcp-servers.json"
 
-AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "").strip()
 OAUTH_CLIENT_ID = os.environ.get("MCP_OAUTH_CLIENT_ID", "").strip()
 OAUTH_CLIENT_SECRET = os.environ.get("MCP_OAUTH_CLIENT_SECRET", "").strip()
+OAUTH_REDIRECT_URIS_ENV = os.environ.get("MCP_OAUTH_REDIRECT_URIS", "").strip()
 SITE_URL = (
     os.environ.get("MCP_URL")
     or os.environ.get("MCP_PUBLIC_URL", "").replace("/mcp", "")
@@ -160,6 +160,18 @@ _STATE_LOCK = threading.Lock()
 _AUTH_CODES: dict[str, dict[str, Any]] = {}
 _ACCESS_TOKENS: dict[str, dict[str, Any]] = {}
 _REFRESH_TOKENS: dict[str, dict[str, Any]] = {}
+
+
+def _allowed_redirect_uris() -> set[str]:
+    allowed = {
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-6e717bc0606ddad4bb72ae30",
+    }
+    if OAUTH_REDIRECT_URIS_ENV:
+        for item in OAUTH_REDIRECT_URIS_ENV.split(","):
+            uri = item.strip()
+            if uri:
+                allowed.add(uri)
+    return allowed
 
 
 @dataclass(frozen=True)
@@ -538,21 +550,32 @@ def _verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
     return False
 
 
+def _prune_expired_oauth_locked(now: int) -> None:
+    expired_codes = [k for k, v in _AUTH_CODES.items() if int(v.get("expires_at", 0)) <= now]
+    for k in expired_codes:
+        _AUTH_CODES.pop(k, None)
+    expired_tokens = [k for k, v in _ACCESS_TOKENS.items() if int(v.get("expires_at", 0)) <= now]
+    for k in expired_tokens:
+        _ACCESS_TOKENS.pop(k, None)
+
+
 def _issue_token_pair(client_id: str, scope: str = "mcp:access") -> dict[str, Any]:
     now = int(time.time())
     access_token = secrets.token_urlsafe(32)
     refresh_token = secrets.token_urlsafe(32)
     expires_in = 3600
 
-    _ACCESS_TOKENS[access_token] = {
-        "client_id": client_id,
-        "scope": scope,
-        "expires_at": now + expires_in,
-    }
-    _REFRESH_TOKENS[refresh_token] = {
-        "client_id": client_id,
-        "scope": scope,
-    }
+    with _STATE_LOCK:
+        _prune_expired_oauth_locked(now)
+        _ACCESS_TOKENS[access_token] = {
+            "client_id": client_id,
+            "scope": scope,
+            "expires_at": now + expires_in,
+        }
+        _REFRESH_TOKENS[refresh_token] = {
+            "client_id": client_id,
+            "scope": scope,
+        }
     return {
         "access_token": access_token,
         "token_type": "Bearer",
@@ -563,13 +586,15 @@ def _issue_token_pair(client_id: str, scope: str = "mcp:access") -> dict[str, An
 
 
 def _is_valid_oauth_bearer(token: str) -> bool:
-    record = _ACCESS_TOKENS.get(token)
-    if not record:
-        return False
-    if record["expires_at"] <= int(time.time()):
-        _ACCESS_TOKENS.pop(token, None)
-        return False
-    return True
+    now = int(time.time())
+    with _STATE_LOCK:
+        record = _ACCESS_TOKENS.get(token)
+        if not record:
+            return False
+        if int(record.get("expires_at", 0)) <= now:
+            _ACCESS_TOKENS.pop(token, None)
+            return False
+        return True
 
 
 class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
@@ -598,7 +623,7 @@ class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
 
 
 class MCPAuthMiddleware(BaseHTTPMiddleware):
-    """Allows discovery/health/favicon/OAuth routes and checks Bearer or OAuth tokens on /mcp."""
+    """Allows discovery/health/favicon/OAuth routes and checks OAuth Bearer tokens on /mcp."""
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -612,16 +637,13 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        auth_required = bool(AUTH_TOKEN or OAUTH_ENABLED)
-        if not auth_required:
+        if not OAUTH_ENABLED:
             return await call_next(request)
 
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer "):
             token = auth[7:].strip()
-            if AUTH_TOKEN and hmac.compare_digest(token, AUTH_TOKEN):
-                return await call_next(request)
-            if OAUTH_ENABLED and _is_valid_oauth_bearer(token):
+            if _is_valid_oauth_bearer(token):
                 return await call_next(request)
 
         base = _base_url(request)
@@ -747,7 +769,6 @@ def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> l
     """Apply a standard unified diff (single or multi-hunk) to a list of lines."""
     lines = diff_text.splitlines()
     idx = 0
-    # Skip optional --- / +++ headers
     while idx < len(lines) and (lines[idx].startswith("--- ") or lines[idx].startswith("+++ ")):
         idx += 1
 
@@ -1281,7 +1302,7 @@ def main() -> None:
                 "icon_url": APP_ICON_URL or None,
                 "local_icon_present": APP_ICON_FILE.exists(),
                 "sdk_icons_attached": bool(_mcp_sdk_icons()),
-                "auth_enabled": bool(AUTH_TOKEN or OAUTH_ENABLED),
+                "auth_enabled": OAUTH_ENABLED,
                 "oauth_enabled": OAUTH_ENABLED,
             }
         )
@@ -1365,16 +1386,24 @@ def main() -> None:
                 {"error": "invalid_request", "error_description": "redirect_uri required"},
                 status_code=400,
             )
+        if redirect_uri not in _allowed_redirect_uris():
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": "redirect_uri not allowed"},
+                status_code=400,
+            )
 
+        now = int(time.time())
         code = secrets.token_urlsafe(24)
-        _AUTH_CODES[code] = {
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "expires_at": int(time.time()) + 300,
-            "code_challenge": code_challenge,
-            "code_challenge_method": code_challenge_method,
-            "scope": scope,
-        }
+        with _STATE_LOCK:
+            _prune_expired_oauth_locked(now)
+            _AUTH_CODES[code] = {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "expires_at": now + 300,
+                "code_challenge": code_challenge,
+                "code_challenge_method": code_challenge_method,
+                "scope": scope,
+            }
         query = {"code": code}
         if state:
             query["state"] = state
@@ -1412,13 +1441,16 @@ def main() -> None:
             return JSONResponse({"error": "invalid_client"}, status_code=401)
 
         grant_type = str(form.get("grant_type", "")).strip()
+        now = int(time.time())
 
         if grant_type == "authorization_code":
             code = str(form.get("code", "")).strip()
             redirect_uri = str(form.get("redirect_uri", "")).strip()
             code_verifier = str(form.get("code_verifier", "")).strip()
-            record = _AUTH_CODES.pop(code, None)
-            if not record or record["expires_at"] <= int(time.time()):
+            with _STATE_LOCK:
+                _prune_expired_oauth_locked(now)
+                record = _AUTH_CODES.pop(code, None)
+            if not record or int(record.get("expires_at", 0)) <= now:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             if record["client_id"] != client_id:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
@@ -1430,7 +1462,8 @@ def main() -> None:
 
         if grant_type == "refresh_token":
             refresh_token = str(form.get("refresh_token", "")).strip()
-            record = _REFRESH_TOKENS.get(refresh_token)
+            with _STATE_LOCK:
+                record = _REFRESH_TOKENS.get(refresh_token)
             if not record or record["client_id"] != client_id:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             return JSONResponse(_issue_token_pair(client_id, record["scope"]))
@@ -1470,7 +1503,7 @@ def main() -> None:
     app.add_route("/oauth/status", oauth_consent_info, methods=["GET"])
     app.add_route("/mcp/servers", list_configured_servers, methods=["GET"])
 
-    if AUTH_TOKEN or OAUTH_ENABLED:
+    if OAUTH_ENABLED:
         app.add_middleware(MCPAuthMiddleware)
     app.add_middleware(HTMLIconHeadMiddleware)
 

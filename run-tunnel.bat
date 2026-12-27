@@ -9,9 +9,9 @@ if not exist "%ENV_FILE%" (
 )
 
 set "TUNNEL_TOKEN="
-for /f "usebackq tokens=1* delims==" %%A in ("%ENV_FILE%") do (
-    set "KEY=%%A"
-    set "VAL=%%B"
+for /f "usebackq eol=# tokens=1* delims==" %%A in ("%ENV_FILE%") do (
+    set "KEY=%%~A"
+    set "VAL=%%~B"
     if /i "!KEY!"=="CLOUDFLARE_TUNNEL_RUN_TOKEN" set "TUNNEL_TOKEN=!VAL!"
     if /i "!KEY!"=="TUNNEL_TOKEN" if "!TUNNEL_TOKEN!"=="" set "TUNNEL_TOKEN=!VAL!"
 )
@@ -30,7 +30,8 @@ if "!TUNNEL_TOKEN!"=="" (
 set "CLOUDFLARE_EXE=cloudflared.exe"
 if exist "C:\Program Files\cloudflared\cloudflared.exe" set "CLOUDFLARE_EXE=C:\Program Files\cloudflared\cloudflared.exe"
 
-powershell.exe -NoProfile -NonInteractive -Command "$env:TUNNEL_TOKEN = $env:TUNNEL_TOKEN; & '%CLOUDFLARE_EXE%' tunnel run"
+set "TUNNEL_TOKEN=!TUNNEL_TOKEN!"
+"%CLOUDFLARE_EXE%" tunnel run
 set "RC=%ERRORLEVEL%"
 set "TUNNEL_TOKEN="
 exit /b %RC%
