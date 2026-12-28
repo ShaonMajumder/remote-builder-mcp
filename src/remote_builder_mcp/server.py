@@ -37,6 +37,10 @@ except ImportError:  # pragma: no cover
     uvicorn = None
 
 
+SERVER_STARTED_AT = int(time.time())
+SESSION_RESTART_GRACE_SEC = 15
+
+
 def _load_dotenv(env_path: Path) -> None:
     """Load KEY=VALUE pairs from .env without overwriting existing OS env vars."""
     if not env_path.exists():
@@ -246,7 +250,6 @@ def _init_db_locked() -> None:
             """
         )
 
-        # One-time migration from legacy JSON file if DB has no approvals yet
         count = conn.execute("SELECT COUNT(*) AS c FROM workspace_approvals").fetchone()["c"]
         if count == 0 and APPROVALS_PATH.exists():
             try:
@@ -421,7 +424,6 @@ class _GitIgnoreMatcher:
 
 
 def _load_gitignore_matcher(start_dir: Path) -> _GitIgnoreMatcher:
-    """Load any ancestor .gitignore files up to approved/static roots, then start_dir."""
     ancestors: list[Path] = []
     cur = start_dir
     stop_roots = set(STATIC_ALLOWED_ROOTS)
@@ -674,7 +676,6 @@ def _icon_entries() -> list[dict[str, Any]]:
 
 
 def _compute_tool_schema_hash() -> str:
-    """Compute a deterministic hash of the currently registered MCP tool schemas."""
     tool_manager = getattr(mcp, "_tool_manager", None)
     tools_obj = getattr(tool_manager, "_tools", None) if tool_manager is not None else None
     payload: list[dict[str, Any]] = []
@@ -693,7 +694,6 @@ def _compute_tool_schema_hash() -> str:
 
 
 async def _emit_tools_list_changed() -> None:
-    """Best-effort MCP notifications/tools/list_changed broadcast across active sessions."""
     low_level = getattr(mcp, "_mcp_server", None)
     session_manager = getattr(mcp, "_session_manager", None)
     sessions = getattr(session_manager, "_sessions", None) if session_manager is not None else None
@@ -997,19 +997,23 @@ class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
 
 
 class MCPSessionRecoveryMiddleware(BaseHTTPMiddleware):
-    """Tracks Mcp-Session-Id in SQLite and flags stale post-restart sessions without silently mutating threads."""
+    """Tracks Mcp-Session-Id in SQLite and avoids false 409s during fresh handshakes."""
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path != "/mcp":
             return await call_next(request)
 
         session_id = (request.headers.get("mcp-session-id") or "").strip()
+        now = int(time.time())
         if session_id:
             if _has_live_transport_session(session_id):
                 _record_mcp_session_seen(session_id)
             else:
                 prev = _lookup_mcp_session(session_id)
-                if prev is not None and request.method == "POST":
+                created_at = int(prev.get("created_at", 0)) if prev else 0
+                within_grace = (now - created_at) < SESSION_RESTART_GRACE_SEC
+                pre_restart = created_at > 0 and created_at < SERVER_STARTED_AT
+                if prev is not None and request.method == "POST" and not within_grace and pre_restart:
                     _mark_session_stale_on_restart(session_id, "session_expired_server_restart")
                     _audit_log(
                         "mcp_session_recovery",
@@ -1100,7 +1104,6 @@ def _require_approved_workspace(
     session_id: str = "",
     require_write: bool = False,
 ) -> tuple[Path, Path]:
-    """Verify session/approval grant from SQLite and return (target, approved_root)."""
     now = int(time.time())
     approvals = _load_approvals()
 
@@ -1208,7 +1211,6 @@ def _capture_windows_screenshot_ps(
     capture_all_windows: bool,
     max_windows: int = 16,
 ) -> dict[str, Any]:
-    """Capture current desktop view or enumerate/capture open GUI windows on Windows."""
     if not sys.platform.startswith("win"):
         raise RuntimeError("Screenshot capture is only supported on Windows.")
 
@@ -1264,7 +1266,6 @@ public class WinCapture {{
     public static extern bool SetProcessDPIAware();
 
     public static bool TryGetExtendedFrameBounds(IntPtr hWnd, out RECT bounds) {{
-        // DWMWA_EXTENDED_FRAME_BOUNDS = 9
         int hr = DwmGetWindowAttribute(hWnd, 9, out bounds, Marshal.SizeOf(typeof(RECT)));
         return hr == 0 && (bounds.Right - bounds.Left) > 20 && (bounds.Bottom - bounds.Top) > 20;
     }}
@@ -1304,20 +1305,11 @@ if (-not $captureAll) {{
     $vw = [WinCapture]::GetSystemMetrics(78)
     $vh = [WinCapture]::GetSystemMetrics(79)
     if ($vw -gt 0 -and $vh -gt 0) {{
-        $x = $vx
-        $y = $vy
-        $w = $vw
-        $h = $vh
+        $x = $vx; $y = $vy; $w = $vw; $h = $vh
     }} else {{
-        $x = 0
-        $y = 0
+        $x = 0; $y = 0
         $w = [WinCapture]::GetSystemMetrics(0)
         $h = [WinCapture]::GetSystemMetrics(1)
-        if ($w -le 0 -or $h -le 0) {{
-            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $w = $bounds.Width
-            $h = $bounds.Height
-        }}
     }}
     $bmp = New-Object System.Drawing.Bitmap($w, $h)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -1342,36 +1334,27 @@ if (-not $captureAll) {{
         $title = $sb.ToString()
         $rect = New-Object WinCapture+RECT
         $hasDwm = [WinCapture]::TryGetExtendedFrameBounds($hwnd, [ref]$rect)
-        if (-not $hasDwm) {{
-            [void][WinCapture]::GetWindowRect($hwnd, [ref]$rect)
-        }}
+        if (-not $hasDwm) {{ [void][WinCapture]::GetWindowRect($hwnd, [ref]$rect) }}
         $w = [Math]::Max(1, $rect.Right - $rect.Left)
         $h = [Math]::Max(1, $rect.Bottom - $rect.Top)
         $isMinimized = [WinCapture]::IsIconic($hwnd)
-
         $bmp = New-Object System.Drawing.Bitmap($w, $h)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $hdc = $g.GetHdc()
         $ok = $false
         if (-not $isMinimized) {{
             $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 3)
-            if (-not $ok) {{
-                $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 2)
-            }}
-            if (-not $ok) {{
-                $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 0)
-            }}
+            if (-not $ok) {{ $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 2) }}
+            if (-not $ok) {{ $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 0) }}
         }}
         $g.ReleaseHdc($hdc)
         $g.Dispose()
-
         $winPath = Join-Path $dir ("{{0}}_win_{{1:D2}}.png" -f $stem, ($i + 1))
         $bmp.Save($winPath, [System.Drawing.Imaging.ImageFormat]::Png)
         $bmp.Dispose()
         $savedFiles += $winPath
         $windowsMeta += @{{ index = ($i + 1); title = $title; width = $w; height = $h; minimized = [bool]$isMinimized; bounds_source = ($(if ($hasDwm) {{ 'dwm' }} else {{ 'rect' }})); captured = [bool]$ok; path = $winPath }}
     }}
-
     @{{ mode = 'all_windows'; total_visible = $total; captured_count = $take; truncated = ($total -gt $take); files = $savedFiles; windows = $windowsMeta }} | ConvertTo-Json -Compress
 }}
 """
@@ -1389,7 +1372,6 @@ if (-not $captureAll) {{
 
 
 def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> list[str]:
-    """Apply a standard unified diff (single or multi-hunk) to a list of lines."""
     lines = diff_text.splitlines()
     idx = 0
     while idx < len(lines) and (lines[idx].startswith("--- ") or lines[idx].startswith("+++ ")):
@@ -1405,7 +1387,6 @@ def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> l
         if not match:
             idx += 1
             continue
-
         orig_start = max(0, int(match.group(1)) - 1)
         if orig_start < cursor:
             raise ValueError(f"Overlapping or unsorted hunk at line {match.group(1)}")
@@ -1441,13 +1422,12 @@ def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> l
 
 @mcp.tool()
 def session_info() -> dict[str, Any]:
-    """Return lightweight server liveness, schema fingerprint, and guard status without requiring workspace approval."""
     schema_info = _schema_state_payload(SITE_URL or f"http://{HOST}:{PORT}")
     return {
         "status": "ok",
         "service": "remote-builder-mcp",
         "app_name": APP_NAME,
-        "version": "1.6.0",
+        "version": "1.6.1",
         "schema_hash": schema_info["schema_hash"],
         "tool_count": schema_info["tool_count"],
         "write_lock": _is_write_locked(),
@@ -1463,19 +1443,16 @@ def approve_workspace(
     ttl_seconds: int = 86400,
     create_if_missing: bool = False,
 ) -> dict[str, Any]:
-    """Approve a directory for a session_id and persist it in SQLite so future calls skip re-approval."""
     clean = (rel_path or "").strip()
     if not clean:
         raise ValueError("Provide a workspace directory path.")
     target = _resolve_candidate_path(clean)
     if target == WORKSPACE_ROOT:
         raise ValueError("Specify an explicit project folder rather than bare workspaces root.")
-
     existed = target.exists()
     if not existed and create_if_missing:
         target.mkdir(parents=True, exist_ok=True)
         existed = True
-
     sid = session_id.strip()
     ttl = max(60, min(int(ttl_seconds), 604800))
     now = int(time.time())
@@ -1487,11 +1464,7 @@ def approve_workspace(
         row = conn.execute(
             """
             SELECT * FROM workspace_approvals
-            WHERE revoked = 0
-              AND expires_at > ?
-              AND resolved_path = ?
-              AND session_id = ?
-              AND allow_write = ?
+            WHERE revoked = 0 AND expires_at > ? AND resolved_path = ? AND session_id = ? AND allow_write = ?
             ORDER BY created_at DESC LIMIT 1
             """,
             (now, resolved_str, sid, write_flag),
@@ -1502,7 +1475,6 @@ def approve_workspace(
             reused["exists"] = target.exists()
             _audit_log("approve_workspace", "reused", resolved_str, row["approval_id"], sid)
             return reused
-
         approval_id = f"apr_{secrets.token_urlsafe(12)}"
         expires_at = now + ttl
         conn.execute(
@@ -1514,7 +1486,6 @@ def approve_workspace(
             """,
             (approval_id, clean, resolved_str, sid, write_flag, now, expires_at),
         )
-
     grant = {
         "approval_id": approval_id,
         "rel_path": clean,
@@ -1534,7 +1505,6 @@ def approve_workspace(
 
 @mcp.tool()
 def list_workspace_approvals() -> list[dict[str, Any]]:
-    """List recorded workspace approvals from SQLite and their current status."""
     now = int(time.time())
     approvals = _load_approvals()
     out: list[dict[str, Any]] = []
@@ -1548,21 +1518,14 @@ def list_workspace_approvals() -> list[dict[str, Any]]:
 
 @mcp.tool()
 def revoke_workspace_approval(approval_id: str) -> dict[str, Any]:
-    """Revoke an existing workspace approval_id immediately in SQLite."""
     aid = approval_id.strip()
     _ensure_db()
     now = int(time.time())
     with _connect_db() as conn:
-        row = conn.execute(
-            "SELECT resolved_path FROM workspace_approvals WHERE approval_id = ?",
-            (aid,),
-        ).fetchone()
+        row = conn.execute("SELECT resolved_path FROM workspace_approvals WHERE approval_id = ?", (aid,)).fetchone()
         if not row:
             raise KeyError(f"Unknown approval_id: {aid}")
-        conn.execute(
-            "UPDATE workspace_approvals SET revoked = 1, revoked_at = ? WHERE approval_id = ?",
-            (now, aid),
-        )
+        conn.execute("UPDATE workspace_approvals SET revoked = 1, revoked_at = ? WHERE approval_id = ?", (now, aid))
         resolved_path = row["resolved_path"]
     _audit_log("revoke_workspace_approval", "revoked", resolved_path, aid)
     return {"approval_id": aid, "revoked": True}
@@ -1576,32 +1539,16 @@ def make_tree(
     max_depth: int = 4,
     max_entries: int = 500,
 ) -> dict[str, Any]:
-    """Build a directory tree inside an approved workspace, excluding hidden and .gitignore entries."""
     if max_depth < 0:
         raise ValueError("max_depth must be >= 0")
     if max_entries < 1:
         raise ValueError("max_entries must be >= 1")
-
-    root, approved_root = _require_approved_workspace(
-        "make_tree", rel_path, approval_id, session_id, require_write=False
-    )
+    root, approved_root = _require_approved_workspace("make_tree", rel_path, approval_id, session_id, require_write=False)
     rel_label = "." if root == approved_root else str(root.relative_to(approved_root))
-
     if not root.exists():
-        return {
-            "root": rel_label,
-            "resolved_path": str(root),
-            "approved_root": str(approved_root),
-            "exists": False,
-            "tree": "",
-            "directories": 0,
-            "files": 0,
-            "truncated": False,
-            "hint": "Directory does not exist. Approve the exact host path with approve_workspace first.",
-        }
+        return {"root": rel_label, "resolved_path": str(root), "approved_root": str(approved_root), "exists": False, "tree": "", "directories": 0, "files": 0, "truncated": False}
     if not root.is_dir():
         raise NotADirectoryError(f"Path is not a directory: {rel_path}")
-
     allowed_for_walk = STATIC_ALLOWED_ROOTS + [approved_root]
     root_matcher = _load_gitignore_matcher(root)
     lines: list[str] = [f"{root}/"]
@@ -1614,14 +1561,7 @@ def make_tree(
         if depth >= max_depth or truncated:
             return
         try:
-            children: list[Path] = []
-            for p in current.iterdir():
-                if not _is_safe_entry(p, allowed_for_walk):
-                    continue
-                is_dir = p.is_dir()
-                if matcher.is_ignored(p, is_dir=is_dir):
-                    continue
-                children.append(p)
+            children = [p for p in current.iterdir() if _is_safe_entry(p, allowed_for_walk) and not matcher.is_ignored(p, is_dir=p.is_dir())]
         except OSError:
             return
         children.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
@@ -1635,48 +1575,25 @@ def make_tree(
             if child.is_dir():
                 dir_count += 1
                 lines.append(f"{prefix}{connector}{child.name}/")
-                child_matcher = matcher.extend_from_dir(child)
-                _walk(child, next_prefix, depth + 1, child_matcher)
+                _walk(child, next_prefix, depth + 1, matcher.extend_from_dir(child))
             else:
                 file_count += 1
                 lines.append(f"{prefix}{connector}{child.name}")
 
     _walk(root, "", 0, root_matcher)
-
-    return {
-        "root": rel_label,
-        "resolved_path": str(root),
-        "approved_root": str(approved_root),
-        "exists": True,
-        "tree": "\n".join(lines),
-        "directories": dir_count,
-        "files": file_count,
-        "truncated": truncated,
-    }
+    return {"root": rel_label, "resolved_path": str(root), "approved_root": str(approved_root), "exists": True, "tree": "\n".join(lines), "directories": dir_count, "files": file_count, "truncated": truncated}
 
 
 @mcp.tool()
-def search_files(
-    rel_path: str,
-    query: str,
-    approval_id: str = "",
-    session_id: str = "",
-    mode: str = "content",
-    max_results: int = 100,
-) -> dict[str, Any]:
-    """Search filenames or UTF-8 text inside an approved workspace (respecting .gitignore)."""
+def search_files(rel_path: str, query: str, approval_id: str = "", session_id: str = "", mode: str = "content", max_results: int = 100) -> dict[str, Any]:
     if not query:
         raise ValueError("query cannot be empty")
     if mode not in ("content", "name"):
         raise ValueError("mode must be 'content' or 'name'")
     max_results = max(1, min(int(max_results), 500))
-
-    root, approved_root = _require_approved_workspace(
-        "search_files", rel_path, approval_id, session_id, require_write=False
-    )
+    root, approved_root = _require_approved_workspace("search_files", rel_path, approval_id, session_id, require_write=False)
     if not root.exists() or not root.is_dir():
         raise NotADirectoryError(f"Path is not a directory: {rel_path}")
-
     allowed_for_walk = STATIC_ALLOWED_ROOTS + [approved_root]
     root_matcher = _load_gitignore_matcher(root)
     matches: list[dict[str, Any]] = []
@@ -1731,64 +1648,33 @@ def search_files(
 
 @mcp.tool()
 def read_file(rel_path: str, approval_id: str = "", session_id: str = "") -> str:
-    """Read a file inside an approved workspace."""
     target, _ = _require_approved_workspace("read_file", rel_path, approval_id, session_id, require_write=False)
     return target.read_text(encoding="utf-8", errors="replace")
 
 
 @mcp.tool()
-def create_directory(
-    rel_path: str,
-    approval_id: str = "",
-    session_id: str = "",
-    parents: bool = True,
-) -> dict[str, Any]:
-    """Create a directory (mkdir) inside a write-approved workspace."""
-    target, approved_root = _require_approved_workspace(
-        "create_directory", rel_path, approval_id, session_id, require_write=True
-    )
+def create_directory(rel_path: str, approval_id: str = "", session_id: str = "", parents: bool = True) -> dict[str, Any]:
+    target, approved_root = _require_approved_workspace("create_directory", rel_path, approval_id, session_id, require_write=True)
     if target == WORKSPACE_ROOT:
         raise PermissionError("Refusing to create directories at bare workspaces root.")
     if target.exists() and not target.is_dir():
         raise FileExistsError(f"A non-directory already exists at: {rel_path}")
     target.mkdir(parents=bool(parents), exist_ok=True)
     rel_label = "." if target == approved_root else str(target.relative_to(approved_root))
-    return {
-        "path": rel_label,
-        "resolved_path": str(target),
-        "status": "created",
-        "parents": bool(parents),
-    }
+    return {"path": rel_label, "resolved_path": str(target), "status": "created", "parents": bool(parents)}
 
 
 @mcp.tool()
-def write_file(
-    rel_path: str,
-    content: str,
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Create or overwrite a file inside a write-approved workspace."""
-    target, approved_root = _require_approved_workspace(
-        "write_file", rel_path, approval_id, session_id, require_write=True
-    )
+def write_file(rel_path: str, content: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    target, approved_root = _require_approved_workspace("write_file", rel_path, approval_id, session_id, require_write=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return {"path": str(target.relative_to(approved_root)), "bytes": len(content.encode("utf-8"))}
 
 
 @mcp.tool()
-def edit_file(
-    rel_path: str,
-    old_text: str,
-    new_text: str,
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Replace an exact snippet in a file inside a write-approved workspace."""
-    target, approved_root = _require_approved_workspace(
-        "edit_file", rel_path, approval_id, session_id, require_write=True
-    )
+def edit_file(rel_path: str, old_text: str, new_text: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    target, approved_root = _require_approved_workspace("edit_file", rel_path, approval_id, session_id, require_write=True)
     current = target.read_text(encoding="utf-8")
     if old_text not in current:
         raise ValueError("old_text not found in file")
@@ -1797,16 +1683,8 @@ def edit_file(
 
 
 @mcp.tool()
-def apply_unified_diff(
-    rel_path: str,
-    unified_diff: str,
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Apply a unified diff patch to a file inside a write-approved workspace."""
-    target, approved_root = _require_approved_workspace(
-        "apply_unified_diff", rel_path, approval_id, session_id, require_write=True
-    )
+def apply_unified_diff(rel_path: str, unified_diff: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    target, approved_root = _require_approved_workspace("apply_unified_diff", rel_path, approval_id, session_id, require_write=True)
     if not target.exists():
         raise FileNotFoundError(f"File not found: {rel_path}")
     original_raw = target.read_text(encoding="utf-8")
@@ -1818,58 +1696,29 @@ def apply_unified_diff(
 
 
 @mcp.tool()
-def rename_path(
-    old_rel_path: str,
-    new_rel_path: str,
-    approval_id: str = "",
-    session_id: str = "",
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """Move or rename a file or folder inside a write-approved workspace."""
-    src, approved_root = _require_approved_workspace(
-        "rename_path", old_rel_path, approval_id, session_id, require_write=True
-    )
-    dst, _ = _require_approved_workspace(
-        "rename_path", new_rel_path, approval_id, session_id, require_write=True
-    )
+def rename_path(old_rel_path: str, new_rel_path: str, approval_id: str = "", session_id: str = "", overwrite: bool = False) -> dict[str, Any]:
+    src, approved_root = _require_approved_workspace("rename_path", old_rel_path, approval_id, session_id, require_write=True)
+    dst, _ = _require_approved_workspace("rename_path", new_rel_path, approval_id, session_id, require_write=True)
     if not src.exists():
         raise FileNotFoundError(f"Source does not exist: {old_rel_path}")
     if dst.exists() and not overwrite:
         raise FileExistsError(f"Destination already exists: {new_rel_path}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and overwrite:
-        if dst.is_dir():
-            shutil.rmtree(dst)
-        else:
-            dst.unlink()
+        shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
     shutil.move(str(src), str(dst))
-    return {
-        "from": str(src.relative_to(approved_root)),
-        "to": str(dst.relative_to(approved_root)),
-        "status": "moved",
-    }
+    return {"from": str(src.relative_to(approved_root)), "to": str(dst.relative_to(approved_root)), "status": "moved"}
 
 
 @mcp.tool()
-def delete_file(
-    rel_path: str,
-    approval_id: str = "",
-    session_id: str = "",
-    recursive_dir: bool = False,
-) -> dict[str, Any]:
-    """Delete a file or directory inside a write-approved workspace."""
-    target, approved_root = _require_approved_workspace(
-        "delete_file", rel_path, approval_id, session_id, require_write=True
-    )
+def delete_file(rel_path: str, approval_id: str = "", session_id: str = "", recursive_dir: bool = False) -> dict[str, Any]:
+    target, approved_root = _require_approved_workspace("delete_file", rel_path, approval_id, session_id, require_write=True)
     if target == approved_root or target == WORKSPACE_ROOT:
         raise PermissionError("Refusing to delete an approved workspace root.")
     if not target.exists():
         raise FileNotFoundError(f"Path does not exist: {rel_path}")
     if target.is_dir():
-        if recursive_dir:
-            shutil.rmtree(target)
-        else:
-            target.rmdir()
+        shutil.rmtree(target) if recursive_dir else target.rmdir()
     else:
         target.unlink()
     return {"path": str(target.relative_to(approved_root)), "status": "deleted"}
@@ -1877,65 +1726,29 @@ def delete_file(
 
 @mcp.tool()
 def create_venv(project_rel_dir: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
-    """Create a Python virtual environment inside a write-approved project subfolder."""
-    proj_dir, _ = _require_approved_workspace(
-        "create_venv", project_rel_dir, approval_id, session_id, require_write=True
-    )
+    proj_dir, _ = _require_approved_workspace("create_venv", project_rel_dir, approval_id, session_id, require_write=True)
     proj_dir.mkdir(parents=True, exist_ok=True)
     venv_dir = proj_dir / ".venv"
-    proc = subprocess.run(
-        [sys.executable, "-m", "venv", str(venv_dir)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    return {
-        "returncode": proc.returncode,
-        "stdout": _cap_output(proc.stdout),
-        "stderr": _cap_output(proc.stderr),
-        "venv": str(venv_dir),
-    }
+    proc = subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, text=True, timeout=120)
+    return {"returncode": proc.returncode, "stdout": _cap_output(proc.stdout), "stderr": _cap_output(proc.stderr), "venv": str(venv_dir)}
 
 
 @mcp.tool()
-def capture_desktop_screenshot(
-    output_rel_path: str = "screenshots/desktop.png",
-    project_rel_dir: str = ".",
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Capture only the current desktop view into a PNG inside a write-approved workspace."""
-    proj_dir, approved_root = _require_approved_workspace(
-        "capture_desktop_screenshot", project_rel_dir, approval_id, session_id, require_write=True
-    )
+def capture_desktop_screenshot(output_rel_path: str = "screenshots/desktop.png", project_rel_dir: str = ".", approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    proj_dir, approved_root = _require_approved_workspace("capture_desktop_screenshot", project_rel_dir, approval_id, session_id, require_write=True)
     out_target = _resolve_candidate_path(output_rel_path, session_roots=[approved_root])
     if _is_under_roots(out_target, [approved_root]) is None:
         out_target = (proj_dir / output_rel_path).resolve()
     if _is_under_roots(out_target, [approved_root]) is None:
         raise PermissionError("output_rel_path must stay inside the approved workspace.")
-
     result = _capture_windows_screenshot_ps(out_target, capture_all_windows=False)
     _audit_log("capture_desktop_screenshot", "captured", str(out_target), approval_id, session_id)
-    return {
-        "status": "captured",
-        "workspace_root": str(approved_root),
-        "result": result,
-    }
+    return {"status": "captured", "workspace_root": str(approved_root), "result": result}
 
 
 @mcp.tool()
-def capture_all_windows_screenshots(
-    output_prefix: str = "screenshots/windows",
-    max_windows: int = 16,
-    timestamped_folder: bool = True,
-    project_rel_dir: str = ".",
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Capture every visible open GUI window into separate PNGs inside a write-approved workspace."""
-    proj_dir, approved_root = _require_approved_workspace(
-        "capture_all_windows_screenshots", project_rel_dir, approval_id, session_id, require_write=True
-    )
+def capture_all_windows_screenshots(output_prefix: str = "screenshots/windows", max_windows: int = 16, timestamped_folder: bool = True, project_rel_dir: str = ".", approval_id: str = "", session_id: str = "") -> dict[str, Any]:
+    proj_dir, approved_root = _require_approved_workspace("capture_all_windows_screenshots", project_rel_dir, approval_id, session_id, require_write=True)
     prefix_clean = (output_prefix or "screenshots/windows").strip().rstrip("/\\")
     if timestamped_folder:
         stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
@@ -1945,47 +1758,25 @@ def capture_all_windows_screenshots(
         effective_prefix = str(parent_rel / stamp / base_name)
     else:
         effective_prefix = prefix_clean
-
     base_out = _resolve_candidate_path(f"{effective_prefix}.png", session_roots=[approved_root])
     if _is_under_roots(base_out, [approved_root]) is None:
         base_out = (proj_dir / f"{effective_prefix}.png").resolve()
     if _is_under_roots(base_out, [approved_root]) is None:
         raise PermissionError("output_prefix must stay inside the approved workspace.")
-
-    result = _capture_windows_screenshot_ps(
-        base_out, capture_all_windows=True, max_windows=max_windows
-    )
+    result = _capture_windows_screenshot_ps(base_out, capture_all_windows=True, max_windows=max_windows)
     _audit_log("capture_all_windows_screenshots", "captured", str(base_out.parent), approval_id, session_id)
-    return {
-        "status": "captured",
-        "workspace_root": str(approved_root),
-        "output_dir": str(base_out.parent),
-        "timestamped_folder": bool(timestamped_folder),
-        "result": result,
-    }
+    return {"status": "captured", "workspace_root": str(approved_root), "output_dir": str(base_out.parent), "timestamped_folder": bool(timestamped_folder), "result": result}
 
 
 @mcp.tool()
-def open_app(
-    app_target: str,
-    args: list[str] | None = None,
-    project_rel_dir: str = ".",
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Open a workstation application or file by explicit path/command inside a write-approved workspace."""
+def open_app(app_target: str, args: list[str] | None = None, project_rel_dir: str = ".", approval_id: str = "", session_id: str = "") -> dict[str, Any]:
     target_str = (app_target or "").strip()
     if not target_str:
         raise ValueError("app_target cannot be empty")
     arg_list = [str(a) for a in (args or [])]
-    combined_check = " ".join([target_str] + arg_list)
-    _check_command(combined_check)
-
-    proj_dir, approved_root = _require_approved_workspace(
-        "open_app", project_rel_dir, approval_id, session_id, require_write=True
-    )
+    _check_command(" ".join([target_str] + arg_list))
+    proj_dir, approved_root = _require_approved_workspace("open_app", project_rel_dir, approval_id, session_id, require_write=True)
     proj_dir.mkdir(parents=True, exist_ok=True)
-
     resolved_exe: str | None = None
     candidate_path = Path(target_str)
     if candidate_path.is_absolute() or ("\\" in target_str) or ("/" in target_str):
@@ -1994,129 +1785,45 @@ def open_app(
             raise FileNotFoundError(f"Application target not found: {app_target}")
         resolved_exe = str(resolved_candidate)
     else:
-        which_hit = shutil.which(target_str)
-        if which_hit:
-            resolved_exe = which_hit
-
+        resolved_exe = shutil.which(target_str)
     if sys.platform.startswith("win"):
-        if resolved_exe:
-            ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
-            ps_exe = resolved_exe.replace("'", "''")
-            if ps_args:
-                ps_cmd = f"Start-Process -FilePath '{ps_exe}' -ArgumentList @({ps_args})"
-            else:
-                ps_cmd = f"Start-Process -FilePath '{ps_exe}'"
-        else:
-            # Fallback for registered app aliases/URIs (validated against DENY_PATTERNS)
-            ps_target = target_str.replace("'", "''")
-            ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
-            ps_cmd = (
-                f"Start-Process -FilePath '{ps_target}' -ArgumentList @({ps_args})"
-                if ps_args
-                else f"Start-Process -FilePath '{ps_target}'"
-            )
+        ps_target = (resolved_exe or target_str).replace("'", "''")
+        ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
+        ps_cmd = f"Start-Process -FilePath '{ps_target}' -ArgumentList @({ps_args})" if ps_args else f"Start-Process -FilePath '{ps_target}'"
         encoded = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
-        argv = [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded,
-        ]
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     else:
-        launcher = resolved_exe or target_str
-        argv = [launcher] + arg_list
-
-    proc = subprocess.run(
-        argv,
-        cwd=str(proj_dir),
-        capture_output=True,
-        text=True,
-        timeout=COMMAND_TIMEOUT_SEC,
-    )
-    _audit_log(
-        "open_app",
-        "launched" if proc.returncode == 0 else "failed",
-        resolved_exe or target_str,
-        approval_id,
-        session_id,
-        detail=f"args={arg_list} rc={proc.returncode}",
-    )
-    return {
-        "returncode": proc.returncode,
-        "launched": proc.returncode == 0,
-        "app_target": target_str,
-        "resolved_executable": resolved_exe,
-        "args": arg_list,
-        "workspace_root": str(approved_root),
-        "stdout": _cap_output(proc.stdout),
-        "stderr": _cap_output(proc.stderr),
-    }
+        argv = [resolved_exe or target_str] + arg_list
+    proc = subprocess.run(argv, cwd=str(proj_dir), capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SEC)
+    _audit_log("open_app", "launched" if proc.returncode == 0 else "failed", resolved_exe or target_str, approval_id, session_id, detail=f"args={arg_list} rc={proc.returncode}")
+    return {"returncode": proc.returncode, "launched": proc.returncode == 0, "app_target": target_str, "resolved_executable": resolved_exe, "args": arg_list, "workspace_root": str(approved_root), "stdout": _cap_output(proc.stdout), "stderr": _cap_output(proc.stderr)}
 
 
 @mcp.tool()
-def run_command(
-    project_rel_dir: str,
-    command: str,
-    approval_id: str = "",
-    session_id: str = "",
-) -> dict[str, Any]:
-    """Run a shell/PowerShell command inside a write-approved project folder."""
+def run_command(project_rel_dir: str, command: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
     _check_command(command)
-    proj_dir, _ = _require_approved_workspace(
-        "run_command", project_rel_dir, approval_id, session_id, require_write=True
-    )
+    proj_dir, _ = _require_approved_workspace("run_command", project_rel_dir, approval_id, session_id, require_write=True)
     proj_dir.mkdir(parents=True, exist_ok=True)
     if sys.platform.startswith("win"):
         encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
-        argv = [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded,
-        ]
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     else:
         argv = ["/bin/sh", "-c", command]
-    proc = subprocess.run(
-        argv,
-        cwd=str(proj_dir),
-        capture_output=True,
-        text=True,
-        timeout=COMMAND_TIMEOUT_SEC,
-    )
-    return {
-        "returncode": proc.returncode,
-        "stdout": _cap_output(proc.stdout),
-        "stderr": _cap_output(proc.stderr),
-    }
+    proc = subprocess.run(argv, cwd=str(proj_dir), capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SEC)
+    return {"returncode": proc.returncode, "stdout": _cap_output(proc.stdout), "stderr": _cap_output(proc.stderr)}
 
 
 @mcp.tool()
 def run_pytest(project_rel_dir: str, approval_id: str = "", session_id: str = "") -> dict[str, Any]:
-    """Run pytest inside an approved project folder."""
-    proj_dir, _ = _require_approved_workspace(
-        "run_pytest", project_rel_dir, approval_id, session_id, require_write=False
-    )
+    proj_dir, _ = _require_approved_workspace("run_pytest", project_rel_dir, approval_id, session_id, require_write=False)
     venv_pytest = proj_dir / ".venv" / ("Scripts/pytest.exe" if sys.platform.startswith("win") else "bin/pytest")
     runner = str(venv_pytest) if venv_pytest.exists() else "pytest"
-    proc = subprocess.run(
-        [runner, "-q"],
-        cwd=str(proj_dir),
-        capture_output=True,
-        text=True,
-        timeout=COMMAND_TIMEOUT_SEC,
-    )
-    return {
-        "returncode": proc.returncode,
-        "stdout": _cap_output(proc.stdout),
-        "stderr": _cap_output(proc.stderr),
-    }
+    proc = subprocess.run([runner, "-q"], cwd=str(proj_dir), capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SEC)
+    return {"returncode": proc.returncode, "stdout": _cap_output(proc.stdout), "stderr": _cap_output(proc.stderr)}
 
 
 def main() -> None:
     _ensure_db()
-
     parser = argparse.ArgumentParser(description="Remote Builder MCP Server")
     parser.add_argument("--stdio", action="store_true", help="Run over stdio transport")
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="streamable-http")
@@ -2139,28 +1846,26 @@ def main() -> None:
 
     async def healthz(request: Request):
         schema_info = _schema_state_payload(_base_url(request))
-        return JSONResponse(
-            {
-                "status": "ok",
-                "service": "remote-builder-mcp",
-                "app_name": APP_NAME,
-                "app_slug": APP_SLUG,
-                "workspace": str(WORKSPACE_ROOT),
-                "static_allowed_roots": [str(r) for r in STATIC_ALLOWED_ROOTS],
-                "db_path": str(DB_PATH),
-                "approvals_path": str(APPROVALS_PATH),
-                "require_workspace_approval": REQUIRE_WORKSPACE_APPROVAL,
-                "write_lock": _is_write_locked(),
-                "audit_log_path": str(AUDIT_LOG_PATH),
-                "icon_url": APP_ICON_URL or None,
-                "local_icon_present": APP_ICON_FILE.exists(),
-                "sdk_icons_attached": bool(_mcp_sdk_icons()),
-                "auth_enabled": OAUTH_ENABLED,
-                "oauth_enabled": OAUTH_ENABLED,
-                "schema_hash": schema_info["schema_hash"],
-                "tool_count": schema_info["tool_count"],
-            }
-        )
+        return JSONResponse({
+            "status": "ok",
+            "service": "remote-builder-mcp",
+            "app_name": APP_NAME,
+            "app_slug": APP_SLUG,
+            "workspace": str(WORKSPACE_ROOT),
+            "static_allowed_roots": [str(r) for r in STATIC_ALLOWED_ROOTS],
+            "db_path": str(DB_PATH),
+            "approvals_path": str(APPROVALS_PATH),
+            "require_workspace_approval": REQUIRE_WORKSPACE_APPROVAL,
+            "write_lock": _is_write_locked(),
+            "audit_log_path": str(AUDIT_LOG_PATH),
+            "icon_url": APP_ICON_URL or None,
+            "local_icon_present": APP_ICON_FILE.exists(),
+            "sdk_icons_attached": bool(_mcp_sdk_icons()),
+            "auth_enabled": OAUTH_ENABLED,
+            "oauth_enabled": OAUTH_ENABLED,
+            "schema_hash": schema_info["schema_hash"],
+            "tool_count": schema_info["tool_count"],
+        })
 
     async def schema_status(request: Request):
         return JSONResponse(_schema_state_payload(_base_url(request)))
@@ -2170,28 +1875,18 @@ def main() -> None:
         base_url = _base_url(request)
         if sid:
             rec = _lookup_mcp_session(sid)
-            return JSONResponse(
-                {
-                    "session_id": sid,
-                    "live_in_memory": _has_live_transport_session(sid),
-                    "db_record": rec,
-                    "requires_user_permission": bool(rec and not _has_live_transport_session(sid)),
-                    "current_schema_hash": _compute_tool_schema_hash(),
-                    "mcp_endpoint": f"{base_url}/mcp",
-                }
-            )
+            return JSONResponse({
+                "session_id": sid,
+                "live_in_memory": _has_live_transport_session(sid),
+                "db_record": rec,
+                "requires_user_permission": bool(rec and not _has_live_transport_session(sid)),
+                "current_schema_hash": _compute_tool_schema_hash(),
+                "mcp_endpoint": f"{base_url}/mcp",
+            })
         _ensure_db()
         with _connect_db() as conn:
-            rows = conn.execute(
-                "SELECT * FROM mcp_session_registry ORDER BY last_seen_at DESC LIMIT 25"
-            ).fetchall()
-        return JSONResponse(
-            {
-                "count": len(rows),
-                "sessions": [dict(r) for r in rows],
-                "current_schema_hash": _compute_tool_schema_hash(),
-            }
-        )
+            rows = conn.execute("SELECT * FROM mcp_session_registry ORDER BY last_seen_at DESC LIMIT 25").fetchall()
+        return JSONResponse({"count": len(rows), "sessions": [dict(r) for r in rows], "current_schema_hash": _compute_tool_schema_hash()})
 
     async def notify_tools_list_changed(request: Request):
         await _emit_tools_list_changed()
@@ -2201,11 +1896,7 @@ def main() -> None:
 
     async def serve_favicon_or_icon(request: Request):
         if APP_ICON_FILE.exists():
-            return FileResponse(
-                APP_ICON_FILE,
-                media_type=_mime_from_target(str(APP_ICON_FILE)),
-                headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
-            )
+            return FileResponse(APP_ICON_FILE, media_type=_mime_from_target(str(APP_ICON_FILE)), headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"})
         if APP_ICON_URL:
             return RedirectResponse(APP_ICON_URL, status_code=302)
         return JSONResponse({"error": "Icon not found"}, status_code=404)
@@ -2215,54 +1906,47 @@ def main() -> None:
 
     async def oauth_server_metadata(request: Request):
         base_url = _base_url(request)
-        return JSONResponse(
-            {
-                "issuer": base_url,
-                "client_name": APP_NAME,
-                "logo_uri": APP_ICON_URL or None,
-                "authorization_endpoint": f"{base_url}/oauth/authorize",
-                "token_endpoint": f"{base_url}/oauth/token",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
-                "code_challenge_methods_supported": ["S256", "plain"],
-                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
-                "scopes_supported": ["mcp:access"],
-            }
-        )
+        return JSONResponse({
+            "issuer": base_url,
+            "client_name": APP_NAME,
+            "logo_uri": APP_ICON_URL or None,
+            "authorization_endpoint": f"{base_url}/oauth/authorize",
+            "token_endpoint": f"{base_url}/oauth/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+            "code_challenge_methods_supported": ["S256", "plain"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+            "scopes_supported": ["mcp:access"],
+        })
 
     async def openid_configuration(request: Request):
         base_url = _base_url(request)
-        return JSONResponse(
-            {
-                "issuer": base_url,
-                "authorization_endpoint": f"{base_url}/oauth/authorize",
-                "token_endpoint": f"{base_url}/oauth/token",
-                "response_types_supported": ["code"],
-                "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256"],
-                "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
-                "code_challenge_methods_supported": ["S256", "plain"],
-                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
-                "scopes_supported": ["openid", "mcp:access"],
-            }
-        )
+        return JSONResponse({
+            "issuer": base_url,
+            "authorization_endpoint": f"{base_url}/oauth/authorize",
+            "token_endpoint": f"{base_url}/oauth/token",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+            "code_challenge_methods_supported": ["S256", "plain"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+            "scopes_supported": ["openid", "mcp:access"],
+        })
 
     async def oauth_protected_resource(request: Request):
         base_url = _base_url(request)
-        return JSONResponse(
-            {
-                "resource": f"{base_url}/mcp",
-                "resource_name": APP_NAME,
-                "authorization_servers": [base_url],
-                "scopes_supported": ["mcp:access"],
-                "bearer_methods_supported": ["header"],
-            }
-        )
+        return JSONResponse({
+            "resource": f"{base_url}/mcp",
+            "resource_name": APP_NAME,
+            "authorization_servers": [base_url],
+            "scopes_supported": ["mcp:access"],
+            "bearer_methods_supported": ["header"],
+        })
 
     async def oauth_authorize(request: Request):
         if not OAUTH_ENABLED:
             return JSONResponse({"error": "OAuth not configured"}, status_code=400)
-
         params = request.query_params
         client_id = params.get("client_id", "")
         redirect_uri = params.get("redirect_uri", "")
@@ -2270,32 +1954,17 @@ def main() -> None:
         code_challenge = params.get("code_challenge", "")
         code_challenge_method = params.get("code_challenge_method", "")
         scope = params.get("scope", "mcp:access")
-
         if not hmac.compare_digest(client_id, OAUTH_CLIENT_ID):
             return JSONResponse({"error": "invalid_client"}, status_code=401)
         if not redirect_uri:
-            return JSONResponse(
-                {"error": "invalid_request", "error_description": "redirect_uri required"},
-                status_code=400,
-            )
+            return JSONResponse({"error": "invalid_request", "error_description": "redirect_uri required"}, status_code=400)
         if redirect_uri not in _allowed_redirect_uris():
-            return JSONResponse(
-                {"error": "invalid_request", "error_description": "redirect_uri not allowed"},
-                status_code=400,
-            )
-
+            return JSONResponse({"error": "invalid_request", "error_description": "redirect_uri not allowed"}, status_code=400)
         now = int(time.time())
         code = secrets.token_urlsafe(24)
         with _STATE_LOCK:
             _prune_expired_oauth_locked(now)
-            _AUTH_CODES[code] = {
-                "client_id": client_id,
-                "redirect_uri": redirect_uri,
-                "expires_at": now + 300,
-                "code_challenge": code_challenge,
-                "code_challenge_method": code_challenge_method,
-                "scope": scope,
-            }
+            _AUTH_CODES[code] = {"client_id": client_id, "redirect_uri": redirect_uri, "expires_at": now + 300, "code_challenge": code_challenge, "code_challenge_method": code_challenge_method, "scope": scope}
         query = {"code": code}
         if state:
             query["state"] = state
@@ -2305,16 +1974,10 @@ def main() -> None:
     async def oauth_token(request: Request):
         if not OAUTH_ENABLED:
             return JSONResponse({"error": "OAuth not configured"}, status_code=400)
-
         content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type:
-            form = await request.json()
-        else:
-            form = dict(await request.form())
-
+        form = await request.json() if "application/json" in content_type else dict(await request.form())
         client_id = str(form.get("client_id", "")).strip()
         client_secret = str(form.get("client_secret", "")).strip()
-
         auth_hdr = request.headers.get("authorization", "")
         if auth_hdr.startswith("Basic "):
             try:
@@ -2325,16 +1988,10 @@ def main() -> None:
                     client_secret = client_secret or basic_secret
             except Exception:
                 pass
-
-        if not (
-            hmac.compare_digest(client_id, OAUTH_CLIENT_ID)
-            and hmac.compare_digest(client_secret, OAUTH_CLIENT_SECRET)
-        ):
+        if not (hmac.compare_digest(client_id, OAUTH_CLIENT_ID) and hmac.compare_digest(client_secret, OAUTH_CLIENT_SECRET)):
             return JSONResponse({"error": "invalid_client"}, status_code=401)
-
         grant_type = str(form.get("grant_type", "")).strip()
         now = int(time.time())
-
         if grant_type == "authorization_code":
             code = str(form.get("code", "")).strip()
             redirect_uri = str(form.get("redirect_uri", "")).strip()
@@ -2342,26 +1999,21 @@ def main() -> None:
             with _STATE_LOCK:
                 _prune_expired_oauth_locked(now)
                 record = _AUTH_CODES.pop(code, None)
-            if not record or int(record.get("expires_at", 0)) <= now:
-                return JSONResponse({"error": "invalid_grant"}, status_code=400)
-            if record["client_id"] != client_id:
+            if not record or int(record.get("expires_at", 0)) <= now or record["client_id"] != client_id:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             if redirect_uri and record["redirect_uri"] != redirect_uri:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             if not _verify_pkce(code_verifier, record["code_challenge"], record["code_challenge_method"]):
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             return JSONResponse(_issue_token_pair(client_id, record["scope"]))
-
         if grant_type == "refresh_token":
             refresh_token = str(form.get("refresh_token", "")).strip()
             record = _is_valid_refresh_token(refresh_token, client_id)
             if not record:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             return JSONResponse(_issue_token_pair(client_id, record["scope"]))
-
         if grant_type == "client_credentials":
             return JSONResponse(_issue_token_pair(client_id, "mcp:access"))
-
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
 
     async def oauth_consent_info(request: Request):
@@ -2369,15 +2021,8 @@ def main() -> None:
 
     async def list_configured_servers(request: Request):
         base_url = _base_url(request)
-        raw = (
-            json.loads(SERVERS_CONFIG.read_text(encoding="utf-8"))
-            if SERVERS_CONFIG.exists()
-            else {"mcpServers": {}}
-        )
-        servers = {
-            name: {"status": "online", "transport": "streamable-http", "endpoint": f"{base_url}/mcp"}
-            for name in raw.get("mcpServers", {})
-        }
+        raw = json.loads(SERVERS_CONFIG.read_text(encoding="utf-8")) if SERVERS_CONFIG.exists() else {"mcpServers": {}}
+        servers = {name: {"status": "online", "transport": "streamable-http", "endpoint": f"{base_url}/mcp"} for name in raw.get("mcpServers", {})}
         return JSONResponse({"gateway": f"{base_url}/mcp", "mcpServers": servers})
 
     app.add_route("/", root_discovery, methods=["GET", "HEAD", "POST"])
