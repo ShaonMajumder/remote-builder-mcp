@@ -1,0 +1,33 @@
+# Release Notes
+
+## v1.4.0 (First Release)
+Anchor commit: `8ef5bb4` (includes `2c74e2b`, `27f5817`, and `8ef5bb4`).
+
+### Features
+- Session-scoped workspace approval grants with TTL, write flags, revocation, and audit logging (`logs/approved_workspaces.json`).
+- Approval enforcement across file, virtual-environment, command, and pytest tools.
+- `.gitignore`-aware `make_tree` filtering hidden entries and escaping symlinks.
+- File and diff tooling plus updated architecture documentation (`.env.example`, `README.md`, `server.py`).
+
+### Improvements & Fixes
+- Added token rotation tooling (`rotate_token.py`), tunnel/startup scripts (`run-tunnel.bat`, `start-mcp.bat`), and Talisman ignore rules (`.talismanrc`).
+
+---
+
+## v2.0.0 (Second Release)
+Anchor commit: `HEAD` (all commits after `8ef5bb4` through `HEAD`).
+
+### Features
+- SQLite-backed OAuth token and MCP session registry persistence in `builder_guard.db`.
+- `MCPSessionRecoveryMiddleware` returning `409 session_expired_restart` with `X-MCP-Session-Recovery: user_permission_required` and `GET /mcp/session-recovery`.
+- Schema fingerprinting (`schema_hash`), `GET /mcp/schema`, `POST /mcp/notify-tools-changed`, and `/healthz` diagnostics.
+- Read-only `session_info` MCP liveness tool without requiring workspace approval.
+- Workstation tools including `create_directory` and `open_app`.
+- Graceful reload and drain supervisor (`scripts/drain_supervisor.py` and `scripts/start-supervisor.bat`) with in-flight draining, `503 server_draining` + `Retry-After`, `/healthz` verification, and rollback safety.
+
+### Improvements & Fixes
+- Removed `MCP_AUTH_TOKEN`, hardened OAuth/refresh-token validation, and added timestamped startup/tunnel logs.
+- Logged `session_expired` / `reauth_required` recovery events to SQLite `audit_events` and `logs/audit.jsonl`.
+- Used `EncodedCommand` in `run_command` and fixed DPI-aware desktop capture.
+- Pinned `BUILDER_MCP_DIR=%REPO_ROOT%` and `PYTHONPATH=%REPO_ROOT%src` in `start.bat` and `scripts/start-mcp.bat`.
+- Added `.talismanrc` checksum ignore for low-severity header-forwarding detection in `scripts/drain_supervisor.py`.

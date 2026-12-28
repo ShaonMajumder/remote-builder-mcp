@@ -191,3 +191,9 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **Commit & Push to `main` (`E:\localAI\agents\mcp_tools\remote-builder-mcp`):** Hold automated/agent-driven `git add` / `git commit` / `git push origin main` workflows from this repo until explicitly requested, keeping release pushes deliberate and reviewed.
 
 * **`mcp-fleet-gateway` Consolidation:** Unify `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+
+## Releases
+
+- **v1.4.0** (`8ef5bb4` — includes `2c74e2b`, `27f5817`, `8ef5bb4`): Workspace approvals, `.gitignore`-aware `make_tree`, file/diff tools, and token rotation. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
+- **v2.0.0** (`HEAD` — commits after `8ef5bb4`): SQLite OAuth/session persistence, `MCPSessionRecoveryMiddleware`, audit logging, `schema_hash` hot-swap endpoints, `session_info`, `BUILDER_MCP_DIR` pinning, and `scripts/drain_supervisor.py`. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
