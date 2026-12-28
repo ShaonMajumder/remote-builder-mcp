@@ -37,13 +37,15 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 |   - _GitIgnoreMatcher & _is_safe_entry (hidden, .git, symlink guard)  |
 |   - _audit_log (thread-safe JSONL writes to logs/audit.jsonl)         |
 |                                                                       |
-|  [MCP Tool Surface (14 Tools)]                                        |
+|  [MCP Tool Surface (16 Tools)]                                        |
 |   - Approvals: approve_workspace, list_workspace_approvals,           |
 |     revoke_workspace_approval                                         |
 |   - Inspection: make_tree, search_files, read_file                    |
 |   - Mutations: write_file, edit_file, apply_unified_diff,             |
 |     rename_path, delete_file                                          |
 |   - Execution: create_venv, open_app, run_command, run_pytest          |
+|   - Screenshots: capture_desktop_screenshot,                          |
+|     capture_all_windows_screenshots                                   |
 +-----------------------------------+-----------------------------------+
                                     |
         +---------------------------+---------------------------+
@@ -114,7 +116,8 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `make_tree` | Approved workspace (read) | Bounded tree excluding hidden, escaping symlinks, and `.gitignore` matches |
 | `search_files` | Approved workspace (read) | Search filenames or UTF-8 content respecting `.gitignore` |
 | `read_file` | Approved workspace (read) | Read UTF-8 file contents |
-| `capture_window_screenshot` | Approved / write-approved workspace | Enumerate open GUI windows or capture a window PNG screenshot |
+| `capture_desktop_screenshot` | Write-approved workspace | Capture a DPI-aware virtual-screen desktop PNG (`SetProcessDPIAware`, `SM_XVIRTUALSCREEN`–`SM_CYVIRTUALSCREEN`, e.g., `1920x1080`) |
+| `capture_all_windows_screenshots` | Write-approved workspace | Capture every visible GUI window into timestamped PNGs using DWM bounds, `IsIconic` guards, and `PrintWindow` fallbacks |
 | `write_file` | Write-approved workspace | Create or overwrite a file |
 | `create_directory` | Write-approved workspace | Create a directory (`mkdir`) with optional parent creation |
 | `edit_file` | Write-approved workspace | Replace the first exact text snippet match |
@@ -152,8 +155,11 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ## Next Demo Topic
 
-**it can open any tool in your workstation** (such as launching `Antigravity IDE.exe` on `features.md`
-
-  * **Guard & Tray Dashboard :** SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation / write-lock controls, and unifying `remote-builder-mcp` with `host-spec-mcp`
-  
-  * **New Tools & Session Refresh:** Demonstrating `create_directory` (`mkdir`) and `capture_window_screenshot` (window enumeration, `PrintWindow` capture, and server restart/refresh so live MCP clients expose newly added tools).
+* **`open_app` Workstation Launcher:** Open any tool or file on the workstation by explicit path (such as launching `Antigravity IDE.exe` on `features.md` without colliding with an `antigravity` alias).
+* **`create_directory` (`mkdir`):** Create project or workspace folders with optional parent creation inside write-approved scopes.
+* **`capture_all_windows_screenshots`:** Enumerate open GUI windows into timestamped folders (`DWMWA_EXTENDED_FRAME_BOUNDS` bounds, `IsIconic` minimized guards, and `PrintWindow` `3 -> 2 -> 0` fallback chain).
+* **`capture_desktop_screenshot`:** Capture a DPI-aware virtual-screen desktop PNG (`SetProcessDPIAware`, `SM_XVIRTUALSCREEN`–`SM_CYVIRTUALSCREEN`, verified at `1920x1080` after fixing `1280x720` clipping, plus noting the `workspaces\screenshots\` relative-path behavior).
+* **In-MCP `C:\` Drive Command & Alarm Policy:** Enforce command guardrails and alerts before launching subprocesses.
+* **Guard & Tray Dashboard:** SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation, and write-lock controls.
+* **`mcp-fleet-gateway` Consolidation:** Unify `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+* **Session Refresh & Tool Discovery:** Restart/reconnect MCP clients so newly added tools appear in `tools/list`.

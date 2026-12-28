@@ -899,6 +899,191 @@ def _cap_output(text: str) -> str:
     return encoded[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace")
 
 
+def _capture_windows_screenshot_ps(
+    output_path: Path,
+    capture_all_windows: bool,
+    max_windows: int = 16,
+) -> dict[str, Any]:
+    """Capture current desktop view or enumerate/capture open GUI windows on Windows."""
+    if not sys.platform.startswith("win"):
+        raise RuntimeError("Screenshot capture is only supported on Windows.")
+
+    out_str = str(output_path).replace("'", "''")
+    mode_flag = "$true" if capture_all_windows else "$false"
+    max_win = max(1, min(int(max_windows), 64))
+
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class WinCapture {{
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {{
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }}
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+
+    public static bool TryGetExtendedFrameBounds(IntPtr hWnd, out RECT bounds) {{
+        // DWMWA_EXTENDED_FRAME_BOUNDS = 9
+        int hr = DwmGetWindowAttribute(hWnd, 9, out bounds, Marshal.SizeOf(typeof(RECT)));
+        return hr == 0 && (bounds.Right - bounds.Left) > 20 && (bounds.Bottom - bounds.Top) > 20;
+    }}
+
+    public static List<IntPtr> GetVisibleWindows() {{
+        var list = new List<IntPtr>();
+        EnumWindows((hWnd, lParam) => {{
+            if (IsWindowVisible(hWnd)) {{
+                var sb = new StringBuilder(256);
+                GetWindowText(hWnd, sb, sb.Capacity);
+                if (sb.Length > 0) {{
+                    RECT r;
+                    if (GetWindowRect(hWnd, out r) && (r.Right - r.Left) > 20 && (r.Bottom - r.Top) > 20) {{
+                        list.Add(hWnd);
+                    }}
+                }}
+            }}
+            return true;
+        }}, IntPtr.Zero);
+        return list;
+    }}
+}}
+"@
+
+$outPath = '{out_str}'
+$captureAll = {mode_flag}
+$maxWins = {max_win}
+$outDir = Split-Path -Parent $outPath
+if ($outDir -and -not (Test-Path $outDir)) {{
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+}}
+
+if (-not $captureAll) {{
+    [void][WinCapture]::SetProcessDPIAware()
+    $vx = [WinCapture]::GetSystemMetrics(76)
+    $vy = [WinCapture]::GetSystemMetrics(77)
+    $vw = [WinCapture]::GetSystemMetrics(78)
+    $vh = [WinCapture]::GetSystemMetrics(79)
+    if ($vw -gt 0 -and $vh -gt 0) {{
+        $x = $vx
+        $y = $vy
+        $w = $vw
+        $h = $vh
+    }} else {{
+        $x = 0
+        $y = 0
+        $w = [WinCapture]::GetSystemMetrics(0)
+        $h = [WinCapture]::GetSystemMetrics(1)
+        if ($w -le 0 -or $h -le 0) {{
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $w = $bounds.Width
+            $h = $bounds.Height
+        }}
+    }}
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose()
+    $bmp.Dispose()
+    @{{ mode = 'desktop'; x = $x; y = $y; width = $w; height = $h; path = $outPath; window_count = 0; windows = @() }} | ConvertTo-Json -Compress
+}} else {{
+    $hwnds = [WinCapture]::GetVisibleWindows()
+    $total = $hwnds.Count
+    $take = [Math]::Min($total, $maxWins)
+    $windowsMeta = @()
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($outPath)
+    $dir = [System.IO.Path]::GetDirectoryName($outPath)
+    $savedFiles = @()
+
+    for ($i = 0; $i -lt $take; $i++) {{
+        $hwnd = $hwnds[$i]
+        $sb = New-Object System.Text.StringBuilder 256
+        [void][WinCapture]::GetWindowText($hwnd, $sb, $sb.Capacity)
+        $title = $sb.ToString()
+        $rect = New-Object WinCapture+RECT
+        $hasDwm = [WinCapture]::TryGetExtendedFrameBounds($hwnd, [ref]$rect)
+        if (-not $hasDwm) {{
+            [void][WinCapture]::GetWindowRect($hwnd, [ref]$rect)
+        }}
+        $w = [Math]::Max(1, $rect.Right - $rect.Left)
+        $h = [Math]::Max(1, $rect.Bottom - $rect.Top)
+        $isMinimized = [WinCapture]::IsIconic($hwnd)
+
+        $bmp = New-Object System.Drawing.Bitmap($w, $h)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $hdc = $g.GetHdc()
+        $ok = $false
+        if (-not $isMinimized) {{
+            $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 3)
+            if (-not $ok) {{
+                $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 2)
+            }}
+            if (-not $ok) {{
+                $ok = [WinCapture]::PrintWindow($hwnd, $hdc, 0)
+            }}
+        }}
+        $g.ReleaseHdc($hdc)
+        $g.Dispose()
+
+        $winPath = Join-Path $dir ("{{0}}_win_{{1:D2}}.png" -f $stem, ($i + 1))
+        $bmp.Save($winPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        $savedFiles += $winPath
+        $windowsMeta += @{{ index = ($i + 1); title = $title; width = $w; height = $h; minimized = [bool]$isMinimized; bounds_source = ($(if ($hasDwm) {{ 'dwm' }} else {{ 'rect' }})); captured = [bool]$ok; path = $winPath }}
+    }}
+
+    @{{ mode = 'all_windows'; total_visible = $total; captured_count = $take; truncated = ($total -gt $take); files = $savedFiles; windows = $windowsMeta }} | ConvertTo-Json -Compress
+}}
+"""
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SEC,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Screenshot capture failed: {_cap_output(proc.stderr or proc.stdout)}")
+    raw_out = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "{}"
+    return json.loads(raw_out, strict=False)
+
+
 def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> list[str]:
     """Apply a standard unified diff (single or multi-hunk) to a list of lines."""
     lines = diff_text.splitlines()
@@ -1389,6 +1574,74 @@ def create_venv(project_rel_dir: str, approval_id: str = "", session_id: str = "
         "stdout": _cap_output(proc.stdout),
         "stderr": _cap_output(proc.stderr),
         "venv": str(venv_dir),
+    }
+
+
+@mcp.tool()
+def capture_desktop_screenshot(
+    output_rel_path: str = "screenshots/desktop.png",
+    project_rel_dir: str = ".",
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Capture only the current desktop view into a PNG inside a write-approved workspace."""
+    proj_dir, approved_root = _require_approved_workspace(
+        "capture_desktop_screenshot", project_rel_dir, approval_id, session_id, require_write=True
+    )
+    out_target = _resolve_candidate_path(output_rel_path, session_roots=[approved_root])
+    if _is_under_roots(out_target, [approved_root]) is None:
+        out_target = (proj_dir / output_rel_path).resolve()
+    if _is_under_roots(out_target, [approved_root]) is None:
+        raise PermissionError("output_rel_path must stay inside the approved workspace.")
+
+    result = _capture_windows_screenshot_ps(out_target, capture_all_windows=False)
+    _audit_log("capture_desktop_screenshot", "captured", str(out_target), approval_id, session_id)
+    return {
+        "status": "captured",
+        "workspace_root": str(approved_root),
+        "result": result,
+    }
+
+
+@mcp.tool()
+def capture_all_windows_screenshots(
+    output_prefix: str = "screenshots/windows",
+    max_windows: int = 16,
+    timestamped_folder: bool = True,
+    project_rel_dir: str = ".",
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Capture every visible open GUI window into separate PNGs inside a write-approved workspace."""
+    proj_dir, approved_root = _require_approved_workspace(
+        "capture_all_windows_screenshots", project_rel_dir, approval_id, session_id, require_write=True
+    )
+    prefix_clean = (output_prefix or "screenshots/windows").strip().rstrip("/\\")
+    if timestamped_folder:
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+        prefix_path = Path(prefix_clean)
+        parent_rel = prefix_path.parent if str(prefix_path.parent) not in ("", ".") else Path("screenshots")
+        base_name = prefix_path.name or "windows"
+        effective_prefix = str(parent_rel / stamp / base_name)
+    else:
+        effective_prefix = prefix_clean
+
+    base_out = _resolve_candidate_path(f"{effective_prefix}.png", session_roots=[approved_root])
+    if _is_under_roots(base_out, [approved_root]) is None:
+        base_out = (proj_dir / f"{effective_prefix}.png").resolve()
+    if _is_under_roots(base_out, [approved_root]) is None:
+        raise PermissionError("output_prefix must stay inside the approved workspace.")
+
+    result = _capture_windows_screenshot_ps(
+        base_out, capture_all_windows=True, max_windows=max_windows
+    )
+    _audit_log("capture_all_windows_screenshots", "captured", str(base_out.parent), approval_id, session_id)
+    return {
+        "status": "captured",
+        "workspace_root": str(approved_root),
+        "output_dir": str(base_out.parent),
+        "timestamped_folder": bool(timestamped_folder),
+        "result": result,
     }
 
 
