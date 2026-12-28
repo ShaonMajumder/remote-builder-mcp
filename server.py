@@ -1393,6 +1393,95 @@ def create_venv(project_rel_dir: str, approval_id: str = "", session_id: str = "
 
 
 @mcp.tool()
+def open_app(
+    app_target: str,
+    args: list[str] | None = None,
+    project_rel_dir: str = ".",
+    approval_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Open a workstation application or file by explicit path/command inside a write-approved workspace."""
+    target_str = (app_target or "").strip()
+    if not target_str:
+        raise ValueError("app_target cannot be empty")
+    arg_list = [str(a) for a in (args or [])]
+    combined_check = " ".join([target_str] + arg_list)
+    _check_command(combined_check)
+
+    proj_dir, approved_root = _require_approved_workspace(
+        "open_app", project_rel_dir, approval_id, session_id, require_write=True
+    )
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_exe: str | None = None
+    candidate_path = Path(target_str)
+    if candidate_path.is_absolute() or ("\\" in target_str) or ("/" in target_str):
+        resolved_candidate = candidate_path.resolve()
+        if not resolved_candidate.exists():
+            raise FileNotFoundError(f"Application target not found: {app_target}")
+        resolved_exe = str(resolved_candidate)
+    else:
+        which_hit = shutil.which(target_str)
+        if which_hit:
+            resolved_exe = which_hit
+
+    if sys.platform.startswith("win"):
+        if resolved_exe:
+            ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
+            ps_exe = resolved_exe.replace("'", "''")
+            if ps_args:
+                ps_cmd = f"Start-Process -FilePath '{ps_exe}' -ArgumentList @({ps_args})"
+            else:
+                ps_cmd = f"Start-Process -FilePath '{ps_exe}'"
+        else:
+            # Fallback for registered app aliases/URIs (validated against DENY_PATTERNS)
+            ps_target = target_str.replace("'", "''")
+            ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
+            ps_cmd = (
+                f"Start-Process -FilePath '{ps_target}' -ArgumentList @({ps_args})"
+                if ps_args
+                else f"Start-Process -FilePath '{ps_target}'"
+            )
+        encoded = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
+        argv = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded,
+        ]
+    else:
+        launcher = resolved_exe or target_str
+        argv = [launcher] + arg_list
+
+    proc = subprocess.run(
+        argv,
+        cwd=str(proj_dir),
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SEC,
+    )
+    _audit_log(
+        "open_app",
+        "launched" if proc.returncode == 0 else "failed",
+        resolved_exe or target_str,
+        approval_id,
+        session_id,
+        detail=f"args={arg_list} rc={proc.returncode}",
+    )
+    return {
+        "returncode": proc.returncode,
+        "launched": proc.returncode == 0,
+        "app_target": target_str,
+        "resolved_executable": resolved_exe,
+        "args": arg_list,
+        "workspace_root": str(approved_root),
+        "stdout": _cap_output(proc.stdout),
+        "stderr": _cap_output(proc.stderr),
+    }
+
+
+@mcp.tool()
 def run_command(
     project_rel_dir: str,
     command: str,

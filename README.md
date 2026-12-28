@@ -43,7 +43,7 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 |   - Inspection: make_tree, search_files, read_file                    |
 |   - Mutations: write_file, edit_file, apply_unified_diff,             |
 |     rename_path, delete_file                                          |
-|   - Execution: create_venv, run_command, run_pytest                   |
+|   - Execution: create_venv, open_app, run_command, run_pytest          |
 +-----------------------------------+-----------------------------------+
                                     |
         +---------------------------+---------------------------+
@@ -122,7 +122,8 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `rename_path` | Write-approved workspace | Move or rename a file or directory |
 | `delete_file` | Write-approved workspace | Delete a file or directory (refuses workspace roots) |
 | `create_venv` | Write-approved folder | Provision `.venv` via `sys.executable -m venv` |
-| `run_command` | Write-approved + denylist | Execute PowerShell or `/bin/sh` with timeout and output cap |
+| `open_app` | Write-approved + denylist | Launch a workstation app or file by explicit path/command |
+| `run_command` | Write-approved + denylist | Execute PowerShell (`-EncodedCommand`) or `/bin/sh` with timeout and output cap |
 | `run_pytest` | Approved folder (read) | Run `pytest -q` using `.venv` if present |
 
 ---
