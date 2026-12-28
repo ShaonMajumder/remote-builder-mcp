@@ -1,8 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
-cd /d "%~dp0"
+for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI\"
+cd /d "%REPO_ROOT%"
 
-set "ENV_FILE=%~dp0.env"
+set "ENV_FILE=%REPO_ROOT%.env"
 if not exist "%ENV_FILE%" (
     echo [ERROR] Missing .env at "%ENV_FILE%". 1>&2
     exit /b 1
@@ -30,7 +31,7 @@ if "!TUNNEL_TOKEN!"=="" (
 set "CLOUDFLARE_EXE=cloudflared.exe"
 if exist "C:\Program Files\cloudflared\cloudflared.exe" set "CLOUDFLARE_EXE=C:\Program Files\cloudflared\cloudflared.exe"
 
-set "LOG_DIR=%~dp0logs"
+set "LOG_DIR=%REPO_ROOT%logs"
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
 
 set "STAMP="

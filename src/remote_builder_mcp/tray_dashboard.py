@@ -29,7 +29,15 @@ def _load_dotenv(env_path: Path) -> None:
             os.environ[k] = v
 
 
-BASE_DIR = Path(os.environ.get("BUILDER_MCP_DIR", Path(__file__).resolve().parent)).resolve()
+def _resolve_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for candidate in (here.parent, *here.parents):
+        if (candidate / "server.py").exists() or (candidate / "scripts" / "start-mcp.bat").exists():
+            return candidate
+    return here.parents[2] if len(here.parents) >= 3 else here.parent
+
+
+BASE_DIR = Path(os.environ.get("BUILDER_MCP_DIR") or _resolve_repo_root()).resolve()
 _load_dotenv(BASE_DIR / ".env")
 
 HOST = (os.environ.get("BUILDER_MCP_HOST") or "127.0.0.1").strip()

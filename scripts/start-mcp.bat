@@ -1,18 +1,21 @@
 @echo off
 setlocal EnableDelayedExpansion
-cd /d "%~dp0"
+for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI\"
+cd /d "%REPO_ROOT%"
 
-set "VENV_DIR=%~dp0.venv"
+set "VENV_DIR=%REPO_ROOT%.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
-set "REQ_FILE=%~dp0requirements.txt"
+set "REQ_FILE=%REPO_ROOT%requirements.txt"
 set "REQ_STAMP=%VENV_DIR%\.req_installed"
-set "ENV_FILE=%~dp0.env"
-set "ENV_EXAMPLE=%~dp0.env.example"
-set "ROTATE_SCRIPT=%~dp0rotate_token.py"
-set "SERVER_SCRIPT=%~dp0server.py"
+set "ENV_FILE=%REPO_ROOT%.env"
+set "ENV_EXAMPLE=%REPO_ROOT%.env.example"
+set "PKG_DIR=%REPO_ROOT%src\remote_builder_mcp"
+set "ROTATE_SCRIPT=%PKG_DIR%\rotate_token.py"
+set "SERVER_SCRIPT=%PKG_DIR%\server.py"
+set "PYTHONPATH=%REPO_ROOT%src"
 
 rem Prepare logs directory and timestamped log file
-set "LOG_DIR=%~dp0logs"
+set "LOG_DIR=%REPO_ROOT%logs"
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
 
 set "STAMP="
@@ -68,7 +71,7 @@ if not exist "%ENV_FILE%" (
         copy /y "%ENV_EXAMPLE%" "%ENV_FILE%" >nul
         call :log "[SETUP] Created .env from .env.example."
     ) else (
-        call :log "[WARN] Neither .env nor .env.example found at "%~dp0"."
+        call :log "[WARN] Neither .env nor .env.example found at "%REPO_ROOT%"."
     )
 )
 

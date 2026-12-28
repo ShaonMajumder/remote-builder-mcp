@@ -62,7 +62,19 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 ## Subsystem Breakdown
 
 ### 1. Transport & Server Composition (`server.py`)
-* **Dual Transport & Card Version:** Supports `streamable-http` (default, via `mcp.streamable_http_app()` + Uvicorn) and `stdio` (`--stdio` or `--transport stdio`), bumping `_mcp_card()` version to `1.4.0`.
+* **Dual Transport & Card Version:** Supports `streamable-http` (default, via `mcp.streamable_http_app()` + Uvicorn) and `stdio` (`--stdio` or `--transport stdio`), bumping `_mcp_card()` version to `1.6.0` with `capabilities.tools.listChanged` and a deterministic `schema_hash`.
+* **Client-Side Schema Freeze Mitigation:** Exposes `GET /mcp/schema` (tool inventory + `schema_hash`), `POST /mcp/notify-tools-changed` (best-effort `notifications/tools/list_changed` broadcast across active sessions), and `schema_hash` / `tool_count` in `/healthz`. Because many chat clients still freeze a thread's `tools/list` on initial binding, clients that ignore `list_changed` must rebind or start a new thread after server restarts or connector toggles.
+
+### Schema Fingerprint (`schema_hash`)
+A **schema fingerprint** is a short, deterministic hash (a 16-character SHA-256 prefix called `schema_hash`) computed from the server's registered MCP tool definitions—their names, descriptions, and parameter schemas.
+
+* **What It Means in Practice:**
+  * **Same tools & schemas = same fingerprint:** Any client or script can compare two snapshots and know immediately that nothing changed.
+  * **Any tool added, removed, or edited = different fingerprint:** Renaming a tool, changing a parameter type, or updating a description alters the hash.
+* **Why It Is Useful Here:**
+  * **Drift detection:** Compare `schema_hash` from `GET /mcp/schema`, `GET /healthz`, or `/.well-known/mcp.json` before and after a server restart or connector toggle.
+  * **Debugging client-side schema freeze:** If the server's `schema_hash` changed after a restart but a chat thread still fails or omits the new tool, you know the issue is a frozen client binding rather than a stale server process.
+  * **Cache/rebind gating:** Automation or gateways can decide whether to reuse an existing session or force a reconnect / new thread.
 * **DNS Rebinding Protection:** `_build_transport_security()` restricts `allowed_hosts` and `allowed_origins` to loopback addresses plus any configured `MCP_URL` / `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS`.
 * **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables.
 
@@ -134,7 +146,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 ## Operational Caveats & Quickstart
 
 * **Bind to Loopback:** Keep `BUILDER_MCP_HOST=127.0.0.1` and terminate TLS through Cloudflare Tunnel with Bearer/OAuth enabled.
-* **Ephemeral OAuth Stores:** `_AUTH_CODES`, `_ACCESS_TOKENS`, and `_REFRESH_TOKENS` live in memory in `server.py`, so server restarts invalidate active OAuth tokens.
+* **SQLite-Backed OAuth & Session Recovery Registry:** `oauth_tokens` persists SHA-256 hashed access and refresh tokens across restarts in `builder_guard.db`, while `mcp_session_registry` records `session_id`, `client_name`, `schema_hash`, and `status` (`active` / `stale_restart`). Because live transport streams still die on process restarts, `MCPSessionRecoveryMiddleware` returns HTTP `409` (`X-MCP-Session-Recovery: user_permission_required`, JSON-RPC code `-32001`, `session_expired_restart`) on stale `POST /mcp` sessions so the user/agent can explicitly gate re-initialization.
 * **IDE Disambiguation:** Always use **Antigravity IDE** (`antigravity-ide.cmd`, not the `antigravity` CLI/alias) when opening workspaces or referencing the editor in demos and docs.
 * **Start Commands:**
   ```bat
@@ -159,7 +171,18 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **`create_directory` (`mkdir`):** Create project or workspace folders with optional parent creation inside write-approved scopes.
 * **`capture_all_windows_screenshots`:** Enumerate open GUI windows into timestamped folders (`DWMWA_EXTENDED_FRAME_BOUNDS` bounds, `IsIconic` minimized guards, and `PrintWindow` `3 -> 2 -> 0` fallback chain).
 * **`capture_desktop_screenshot`:** Capture a DPI-aware virtual-screen desktop PNG (`SetProcessDPIAware`, `SM_XVIRTUALSCREEN`–`SM_CYVIRTUALSCREEN`, verified at `1920x1080` after fixing `1280x720` clipping, plus noting the `workspaces\screenshots\` relative-path behavior).
-* **In-MCP `C:\` Drive Command & Alarm Policy:** Enforce command guardrails and alerts before launching subprocesses.
 * **Guard & Tray Dashboard:** SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation, and write-lock controls.
-* **`mcp-fleet-gateway` Consolidation:** Unify `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+* **Client-Side Schema Freeze & Hot-Swap Recovery:** Demonstrate why chat clients lock `tools/list` on thread binding, how the deterministic `schema_hash` fingerprint (16-char SHA-256 prefix over tool names, descriptions, and parameter schemas) from `GET /mcp/schema`, `/healthz`, or `/.well-known/mcp.json` detects drift and gates cache/rebind decisions after a restart or connector toggle, how `POST /mcp/notify-tools-changed` triggers `notifications/tools/list_changed`, and when to open a fresh thread/rebind.
+* **Restart-Safe Auth & User-Gated Session Recovery:** Show how SQLite-persisted `oauth_tokens` survive `server.py` restarts while `mcp_session_registry` and `MCPSessionRecoveryMiddleware` (`409 session_expired_restart`) require explicit user confirmation before dropping a cached `Mcp-Session-Id` and re-running `initialize` + `tools/list`.
+
+---
+
+## Hold Feature
+
 * **Session Refresh & Tool Discovery:** Restart/reconnect MCP clients so newly added tools appear in `tools/list`.
+
+* **`mcp-fleet-gateway` Consolidation:** Unify `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.
+
+* **Commit & Push to `main` (`E:\localAI\agents\mcp_tools\remote-builder-mcp`):** Hold automated/agent-driven `git add` / `git commit` / `git push origin main` workflows from this repo until explicitly requested, keeping release pushes deliberate and reviewed.
+
+* **`mcp-fleet-gateway` Consolidation:** Unify `remote-builder-mcp` with `host-spec-mcp` behind a single OAuth 2.1/PKCE edge.

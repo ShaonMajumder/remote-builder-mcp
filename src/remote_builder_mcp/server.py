@@ -219,6 +219,30 @@ def _init_db_locked() -> None:
             );
             INSERT OR IGNORE INTO guard_settings(key, value, updated_at)
             VALUES ('write_lock', '0', 0);
+
+            CREATE TABLE IF NOT EXISTS oauth_tokens (
+                token_hash  TEXT PRIMARY KEY,
+                token_type  TEXT NOT NULL,
+                client_id   TEXT NOT NULL,
+                scope       TEXT NOT NULL DEFAULT 'mcp:access',
+                expires_at  INTEGER NOT NULL,
+                created_at  INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_tokens_exp
+                ON oauth_tokens(token_type, expires_at);
+
+            CREATE TABLE IF NOT EXISTS mcp_session_registry (
+                session_id        TEXT PRIMARY KEY,
+                client_name       TEXT NOT NULL DEFAULT '',
+                schema_hash       TEXT NOT NULL DEFAULT '',
+                status            TEXT NOT NULL DEFAULT 'active',
+                created_at        INTEGER NOT NULL,
+                last_seen_at      INTEGER NOT NULL,
+                invalidated_at    INTEGER,
+                invalidate_reason TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_registry_seen
+                ON mcp_session_registry(last_seen_at DESC);
             """
         )
 
@@ -649,13 +673,75 @@ def _icon_entries() -> list[dict[str, Any]]:
     ]
 
 
+def _compute_tool_schema_hash() -> str:
+    """Compute a deterministic hash of the currently registered MCP tool schemas."""
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    tools_obj = getattr(tool_manager, "_tools", None) if tool_manager is not None else None
+    payload: list[dict[str, Any]] = []
+    if isinstance(tools_obj, dict):
+        for name in sorted(tools_obj.keys()):
+            t = tools_obj[name]
+            payload.append(
+                {
+                    "name": name,
+                    "description": getattr(t, "description", "") or "",
+                    "parameters": getattr(t, "parameters", None),
+                }
+            )
+    serialized = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()[:16]
+
+
+async def _emit_tools_list_changed() -> None:
+    """Best-effort MCP notifications/tools/list_changed broadcast across active sessions."""
+    low_level = getattr(mcp, "_mcp_server", None)
+    session_manager = getattr(mcp, "_session_manager", None)
+    sessions = getattr(session_manager, "_sessions", None) if session_manager is not None else None
+    if isinstance(sessions, dict):
+        for sess in list(sessions.values()):
+            send_notif = getattr(sess, "send_tool_list_changed", None)
+            if callable(send_notif):
+                try:
+                    await send_notif()
+                except Exception:
+                    pass
+    if low_level is not None and hasattr(low_level, "request_context"):
+        try:
+            ctx = low_level.request_context
+            session = getattr(ctx, "session", None)
+            if session is not None and hasattr(session, "send_tool_list_changed"):
+                await session.send_tool_list_changed()
+        except Exception:
+            pass
+
+
+def _schema_state_payload(base_url: str) -> dict[str, Any]:
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    tools_obj = getattr(tool_manager, "_tools", None) if tool_manager is not None else {}
+    tool_names = sorted(tools_obj.keys()) if isinstance(tools_obj, dict) else []
+    schema_hash = _compute_tool_schema_hash()
+    return {
+        "schema_hash": schema_hash,
+        "tool_count": len(tool_names),
+        "tools": tool_names,
+        "list_changed_notification": "notifications/tools/list_changed",
+        "client_freeze_mitigation": "rebind_or_new_thread_required_when_client_locks_tools_list",
+        "mcp_endpoint": f"{base_url}/mcp",
+    }
+
+
 def _mcp_card(base_url: str) -> dict[str, Any]:
     icons = _icon_entries()
+    schema_hash = _compute_tool_schema_hash()
     card: dict[str, Any] = {
         "name": APP_SLUG,
         "title": APP_NAME,
         "description": APP_DESCRIPTION,
-        "version": "1.5.0",
+        "version": "1.6.0",
+        "schema_hash": schema_hash,
+        "capabilities": {
+            "tools": {"listChanged": True},
+        },
         "remotes": [{"type": "streamable-http", "url": f"{base_url}/mcp"}],
         "oauth": {
             "authorization_server": f"{base_url}/.well-known/oauth-authorization-server",
@@ -680,6 +766,10 @@ def _verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
     return False
 
 
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _prune_expired_oauth_locked(now: int) -> None:
     expired_codes = [k for k, v in _AUTH_CODES.items() if int(v.get("expires_at", 0)) <= now]
     for k in expired_codes:
@@ -687,6 +777,15 @@ def _prune_expired_oauth_locked(now: int) -> None:
     expired_tokens = [k for k, v in _ACCESS_TOKENS.items() if int(v.get("expires_at", 0)) <= now]
     for k in expired_tokens:
         _ACCESS_TOKENS.pop(k, None)
+    try:
+        _init_db_locked()
+        with _connect_db() as conn:
+            conn.execute(
+                "DELETE FROM oauth_tokens WHERE token_type = 'access' AND expires_at <= ?",
+                (now,),
+            )
+    except Exception:
+        pass
 
 
 def _issue_token_pair(client_id: str, scope: str = "mcp:access") -> dict[str, Any]:
@@ -694,18 +793,41 @@ def _issue_token_pair(client_id: str, scope: str = "mcp:access") -> dict[str, An
     access_token = secrets.token_urlsafe(32)
     refresh_token = secrets.token_urlsafe(32)
     expires_in = 3600
+    access_expires_at = now + expires_in
+    refresh_expires_at = now + 86400 * 30
 
     with _STATE_LOCK:
         _prune_expired_oauth_locked(now)
         _ACCESS_TOKENS[access_token] = {
             "client_id": client_id,
             "scope": scope,
-            "expires_at": now + expires_in,
+            "expires_at": access_expires_at,
         }
         _REFRESH_TOKENS[refresh_token] = {
             "client_id": client_id,
             "scope": scope,
         }
+        try:
+            _init_db_locked()
+            with _connect_db() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO oauth_tokens(
+                        token_hash, token_type, client_id, scope, expires_at, created_at
+                    ) VALUES (?, 'access', ?, ?, ?, ?)
+                    """,
+                    (_token_hash(access_token), client_id, scope, access_expires_at, now),
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO oauth_tokens(
+                        token_hash, token_type, client_id, scope, expires_at, created_at
+                    ) VALUES (?, 'refresh', ?, ?, ?, ?)
+                    """,
+                    (_token_hash(refresh_token), client_id, scope, refresh_expires_at, now),
+                )
+        except Exception:
+            pass
     return {
         "access_token": access_token,
         "token_type": "Bearer",
@@ -719,12 +841,134 @@ def _is_valid_oauth_bearer(token: str) -> bool:
     now = int(time.time())
     with _STATE_LOCK:
         record = _ACCESS_TOKENS.get(token)
-        if not record:
-            return False
-        if int(record.get("expires_at", 0)) <= now:
+        if record:
+            if int(record.get("expires_at", 0)) > now:
+                return True
             _ACCESS_TOKENS.pop(token, None)
-            return False
-        return True
+        try:
+            _init_db_locked()
+            with _connect_db() as conn:
+                row = conn.execute(
+                    """
+                    SELECT client_id, scope, expires_at FROM oauth_tokens
+                    WHERE token_hash = ? AND token_type = 'access' AND expires_at > ?
+                    """,
+                    (_token_hash(token), now),
+                ).fetchone()
+            if row:
+                _ACCESS_TOKENS[token] = {
+                    "client_id": row["client_id"],
+                    "scope": row["scope"],
+                    "expires_at": int(row["expires_at"]),
+                }
+                return True
+        except Exception:
+            pass
+        return False
+
+
+def _is_valid_refresh_token(refresh_token: str, client_id: str) -> dict[str, Any] | None:
+    now = int(time.time())
+    with _STATE_LOCK:
+        record = _REFRESH_TOKENS.get(refresh_token)
+        if record and record.get("client_id") == client_id:
+            return record
+        try:
+            _init_db_locked()
+            with _connect_db() as conn:
+                row = conn.execute(
+                    """
+                    SELECT client_id, scope, expires_at FROM oauth_tokens
+                    WHERE token_hash = ? AND token_type = 'refresh' AND expires_at > ?
+                    """,
+                    (_token_hash(refresh_token), now),
+                ).fetchone()
+            if row and row["client_id"] == client_id:
+                rec = {"client_id": row["client_id"], "scope": row["scope"]}
+                _REFRESH_TOKENS[refresh_token] = rec
+                return rec
+        except Exception:
+            pass
+        return None
+
+
+def _record_mcp_session_seen(session_id: str, client_name: str = "") -> None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    now = int(time.time())
+    schema_hash = _compute_tool_schema_hash()
+    try:
+        _ensure_db()
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_session_registry(
+                    session_id, client_name, schema_hash, status, created_at, last_seen_at
+                ) VALUES (?, ?, ?, 'active', ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE mcp_session_registry.client_name END,
+                    schema_hash = excluded.schema_hash,
+                    status = 'active',
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (sid, client_name.strip(), schema_hash, now, now),
+            )
+    except Exception:
+        pass
+
+
+def _lookup_mcp_session(session_id: str) -> dict[str, Any] | None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        _ensure_db()
+        with _connect_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM mcp_session_registry WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        if not row:
+            return None
+        return dict(row)
+    except Exception:
+        return None
+
+
+def _mark_session_stale_on_restart(session_id: str, reason: str = "session_expired_server_restart") -> dict[str, Any] | None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    now = int(time.time())
+    prev = _lookup_mcp_session(sid)
+    try:
+        _ensure_db()
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                UPDATE mcp_session_registry
+                SET status = 'stale_restart',
+                    invalidated_at = COALESCE(invalidated_at, ?),
+                    invalidate_reason = ?
+                WHERE session_id = ?
+                """,
+                (now, reason, sid),
+            )
+    except Exception:
+        pass
+    return prev
+
+
+def _has_live_transport_session(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    session_manager = getattr(mcp, "_session_manager", None)
+    sessions = getattr(session_manager, "_sessions", None) if session_manager is not None else None
+    if isinstance(sessions, dict):
+        return sid in sessions
+    return False
 
 
 class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
@@ -750,6 +994,59 @@ class HTMLIconHeadMiddleware(BaseHTTPMiddleware):
             headers=headers,
             media_type="text/html",
         )
+
+
+class MCPSessionRecoveryMiddleware(BaseHTTPMiddleware):
+    """Tracks Mcp-Session-Id in SQLite and flags stale post-restart sessions without silently mutating threads."""
+
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path != "/mcp":
+            return await call_next(request)
+
+        session_id = (request.headers.get("mcp-session-id") or "").strip()
+        if session_id:
+            if _has_live_transport_session(session_id):
+                _record_mcp_session_seen(session_id)
+            else:
+                prev = _lookup_mcp_session(session_id)
+                if prev is not None and request.method == "POST":
+                    _mark_session_stale_on_restart(session_id, "session_expired_server_restart")
+                    base = _base_url(request)
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32001,
+                                "message": "MCP session expired due to server restart; user confirmation required to re-initialize.",
+                                "data": {
+                                    "code": "session_expired_restart",
+                                    "session_id": session_id,
+                                    "previous_session": {
+                                        "client_name": prev.get("client_name", ""),
+                                        "schema_hash": prev.get("schema_hash", ""),
+                                        "last_seen_at": prev.get("last_seen_at"),
+                                    },
+                                    "current_schema_hash": _compute_tool_schema_hash(),
+                                    "requires_user_permission": True,
+                                    "recovery_steps": [
+                                        "notify_user_session_expired_due_to_server_restart",
+                                        "drop_cached_mcp_session_id",
+                                        "run_initialize",
+                                        "refresh_tools_list",
+                                    ],
+                                    "schema_endpoint": f"{base}/mcp/schema",
+                                },
+                            },
+                        },
+                        status_code=409,
+                        headers={"X-MCP-Session-Recovery": "user_permission_required"},
+                    )
+
+        response = await call_next(request)
+        resp_sid = (response.headers.get("mcp-session-id") or session_id).strip()
+        if resp_sid:
+            _record_mcp_session_seen(resp_sid)
+        return response
 
 
 class MCPAuthMiddleware(BaseHTTPMiddleware):
@@ -1818,6 +2115,7 @@ def main() -> None:
         return JSONResponse(_mcp_card(_base_url(request)))
 
     async def healthz(request: Request):
+        schema_info = _schema_state_payload(_base_url(request))
         return JSONResponse(
             {
                 "status": "ok",
@@ -1836,8 +2134,47 @@ def main() -> None:
                 "sdk_icons_attached": bool(_mcp_sdk_icons()),
                 "auth_enabled": OAUTH_ENABLED,
                 "oauth_enabled": OAUTH_ENABLED,
+                "schema_hash": schema_info["schema_hash"],
+                "tool_count": schema_info["tool_count"],
             }
         )
+
+    async def schema_status(request: Request):
+        return JSONResponse(_schema_state_payload(_base_url(request)))
+
+    async def session_recovery_status(request: Request):
+        sid = (request.query_params.get("session_id") or "").strip()
+        base_url = _base_url(request)
+        if sid:
+            rec = _lookup_mcp_session(sid)
+            return JSONResponse(
+                {
+                    "session_id": sid,
+                    "live_in_memory": _has_live_transport_session(sid),
+                    "db_record": rec,
+                    "requires_user_permission": bool(rec and not _has_live_transport_session(sid)),
+                    "current_schema_hash": _compute_tool_schema_hash(),
+                    "mcp_endpoint": f"{base_url}/mcp",
+                }
+            )
+        _ensure_db()
+        with _connect_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mcp_session_registry ORDER BY last_seen_at DESC LIMIT 25"
+            ).fetchall()
+        return JSONResponse(
+            {
+                "count": len(rows),
+                "sessions": [dict(r) for r in rows],
+                "current_schema_hash": _compute_tool_schema_hash(),
+            }
+        )
+
+    async def notify_tools_list_changed(request: Request):
+        await _emit_tools_list_changed()
+        payload = _schema_state_payload(_base_url(request))
+        payload["notified"] = True
+        return JSONResponse(payload)
 
     async def serve_favicon_or_icon(request: Request):
         if APP_ICON_FILE.exists():
@@ -2023,6 +2360,8 @@ def main() -> None:
 
     app.add_route("/", root_discovery, methods=["GET", "HEAD", "POST"])
     app.add_route("/healthz", healthz, methods=["GET"])
+    app.add_route("/mcp/schema", schema_status, methods=["GET"])
+    app.add_route("/mcp/notify-tools-changed", notify_tools_list_changed, methods=["POST"])
     app.add_route("/favicon.ico", serve_favicon_or_icon, methods=["GET", "HEAD"])
     app.add_route("/icon.png", serve_favicon_or_icon, methods=["GET", "HEAD"])
     app.add_route("/.well-known/mcp.json", well_known_mcp, methods=["GET"])

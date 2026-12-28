@@ -97,8 +97,8 @@ def main() -> None:
     parser.add_argument(
         "--env-file",
         type=Path,
-        default=Path(__file__).resolve().parent / ".env",
-        help="Path to .env file (default: <script_dir>/.env)",
+        default=Path(__file__).resolve().parents[2] / ".env",
+        help="Path to .env file (default: <repo_root>/.env)",
     )
     parser.add_argument(
         "--key",
