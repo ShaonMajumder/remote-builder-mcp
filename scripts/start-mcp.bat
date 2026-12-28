@@ -2,6 +2,7 @@
 setlocal EnableDelayedExpansion
 for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI\"
 cd /d "%REPO_ROOT%"
+set "BUILDER_MCP_DIR=%REPO_ROOT%"
 
 set "VENV_DIR=%REPO_ROOT%.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"

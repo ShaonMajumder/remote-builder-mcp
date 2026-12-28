@@ -3,6 +3,7 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "REPO_ROOT=%~dp0"
+set "BUILDER_MCP_DIR=%REPO_ROOT%"
 set "MCP_BAT=%REPO_ROOT%scripts\start-mcp.bat"
 set "TUNNEL_BAT=%REPO_ROOT%scripts\run-tunnel.bat"
 set "TRAY_SCRIPT=%REPO_ROOT%tray_dashboard.py"

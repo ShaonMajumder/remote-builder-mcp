@@ -76,7 +76,7 @@ A **schema fingerprint** is a short, deterministic hash (a 16-character SHA-256 
   * **Debugging client-side schema freeze:** If the server's `schema_hash` changed after a restart but a chat thread still fails or omits the new tool, you know the issue is a frozen client binding rather than a stale server process.
   * **Cache/rebind gating:** Automation or gateways can decide whether to reuse an existing session or force a reconnect / new thread.
 * **DNS Rebinding Protection:** `_build_transport_security()` restricts `allowed_hosts` and `allowed_origins` to loopback addresses plus any configured `MCP_URL` / `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS`.
-* **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables.
+* **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables, and both `start.bat` and `scripts\start-mcp.bat` explicitly pin `BUILDER_MCP_DIR=%REPO_ROOT%` (with `PYTHONPATH=%REPO_ROOT%src`) so restarts keep deterministic import paths.
 
 ### 2. Auth, Discovery & OAuth 2.1 / PKCE
 * **Static & OAuth Bearer Auth:** `MCPAuthMiddleware` exempts `/`, `/healthz`, `/favicon.ico`, `/icon.png`, `/.well-known/*`, and `/oauth/*`, and enforces `hmac.compare_digest` checks on `MCP_AUTH_TOKEN` or ephemeral in-memory OAuth access tokens.
@@ -177,6 +177,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **Restart-Safe Auth & User-Gated Session Recovery:** Show how SQLite-persisted `oauth_tokens` survive `server.py` restarts while `mcp_session_registry` and `MCPSessionRecoveryMiddleware` (`409 session_expired_restart`) require explicit user confirmation before dropping a cached `Mcp-Session-Id` and re-running `initialize` + `tools/list`.
 * **Wired Session Recovery & Refresh-Token Verification (`192db6b`):** Demo the active `MCPSessionRecoveryMiddleware` (`409 session_expired_restart` + `X-MCP-Session-Recovery: user_permission_required`), `GET /mcp/session-recovery` registry queries, SQLite-backed `refresh_token` renewals across restarts, and `session_expired` / `reauth_required` audit logging in `audit_events` + `logs/audit.jsonl`.
 * **Liveness Check Without Workspace Approval (`session_info`):** Call `session_info()` to verify server health, `schema_hash`, `tool_count`, `write_lock`, and `db_path` before approving any workspace.
+* **Launcher Env Pinning (`BUILDER_MCP_DIR`):** Verify `start.bat` and `scripts\start-mcp.bat` export `BUILDER_MCP_DIR=%REPO_ROOT%` alongside `PYTHONPATH=%REPO_ROOT%src` across restarts.
 
 ---
 
