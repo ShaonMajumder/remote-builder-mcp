@@ -1011,6 +1011,13 @@ class MCPSessionRecoveryMiddleware(BaseHTTPMiddleware):
                 prev = _lookup_mcp_session(session_id)
                 if prev is not None and request.method == "POST":
                     _mark_session_stale_on_restart(session_id, "session_expired_server_restart")
+                    _audit_log(
+                        "mcp_session_recovery",
+                        "session_expired",
+                        "/mcp",
+                        session_id=session_id,
+                        detail=f"reauth_required prev_schema={prev.get('schema_hash', '')}",
+                    )
                     base = _base_url(request)
                     return JSONResponse(
                         {
