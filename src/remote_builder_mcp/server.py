@@ -1440,6 +1440,22 @@ def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> l
 
 
 @mcp.tool()
+def session_info() -> dict[str, Any]:
+    """Return lightweight server liveness, schema fingerprint, and guard status without requiring workspace approval."""
+    schema_info = _schema_state_payload(SITE_URL or f"http://{HOST}:{PORT}")
+    return {
+        "status": "ok",
+        "service": "remote-builder-mcp",
+        "app_name": APP_NAME,
+        "version": "1.6.0",
+        "schema_hash": schema_info["schema_hash"],
+        "tool_count": schema_info["tool_count"],
+        "write_lock": _is_write_locked(),
+        "db_path": str(DB_PATH),
+    }
+
+
+@mcp.tool()
 def approve_workspace(
     rel_path: str,
     session_id: str = "",

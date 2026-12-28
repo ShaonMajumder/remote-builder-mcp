@@ -122,6 +122,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | Tool | Gate | Purpose |
 | :--- | :--- | :--- |
+| `session_info` | Read-only (no approval) | Lightweight liveness check returning `schema_hash`, `tool_count`, `write_lock`, and `db_path` |
 | `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
 | `list_workspace_approvals` | Read-only | Inspect recorded approvals and expiration status |
 | `revoke_workspace_approval` | Approval ID | Immediately revoke an approval grant |
@@ -175,6 +176,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **Client-Side Schema Freeze & Hot-Swap Recovery:** Demonstrate why chat clients lock `tools/list` on thread binding, how the deterministic `schema_hash` fingerprint (16-char SHA-256 prefix over tool names, descriptions, and parameter schemas) from `GET /mcp/schema`, `/healthz`, or `/.well-known/mcp.json` detects drift and gates cache/rebind decisions after a restart or connector toggle, how `POST /mcp/notify-tools-changed` triggers `notifications/tools/list_changed`, and when to open a fresh thread/rebind.
 * **Restart-Safe Auth & User-Gated Session Recovery:** Show how SQLite-persisted `oauth_tokens` survive `server.py` restarts while `mcp_session_registry` and `MCPSessionRecoveryMiddleware` (`409 session_expired_restart`) require explicit user confirmation before dropping a cached `Mcp-Session-Id` and re-running `initialize` + `tools/list`.
 * **Wired Session Recovery & Refresh-Token Verification (`192db6b`):** Demo the active `MCPSessionRecoveryMiddleware` (`409 session_expired_restart` + `X-MCP-Session-Recovery: user_permission_required`), `GET /mcp/session-recovery` registry queries, SQLite-backed `refresh_token` renewals across restarts, and `session_expired` / `reauth_required` audit logging in `audit_events` + `logs/audit.jsonl`.
+* **Liveness Check Without Workspace Approval (`session_info`):** Call `session_info()` to verify server health, `schema_hash`, `tool_count`, `write_lock`, and `db_path` before approving any workspace.
 
 ---
 
