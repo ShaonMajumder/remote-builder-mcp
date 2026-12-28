@@ -76,7 +76,7 @@ A **schema fingerprint** is a short, deterministic hash (a 16-character SHA-256 
   * **Debugging client-side schema freeze:** If the server's `schema_hash` changed after a restart but a chat thread still fails or omits the new tool, you know the issue is a frozen client binding rather than a stale server process.
   * **Cache/rebind gating:** Automation or gateways can decide whether to reuse an existing session or force a reconnect / new thread.
 * **DNS Rebinding Protection:** `_build_transport_security()` restricts `allowed_hosts` and `allowed_origins` to loopback addresses plus any configured `MCP_URL` / `MCP_PUBLIC_URL` / `MCP_ALLOWED_HOSTS`.
-* **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables, and both `start.bat` and `scripts\start-mcp.bat` explicitly pin `BUILDER_MCP_DIR=%REPO_ROOT%` (with `PYTHONPATH=%REPO_ROOT%src`) so restarts keep deterministic import paths.
+* **Runtime Config Loading:** `_load_dotenv()` reads `.env` from `BASE_DIR` without overriding pre-existing OS environment variables, both `start.bat` and `scripts\start-mcp.bat` explicitly pin `BUILDER_MCP_DIR=%REPO_ROOT%` (with `PYTHONPATH=%REPO_ROOT%src`), and `scripts\drain_supervisor.py` (launched via `scripts\start-supervisor.bat`) provides a zero-downtime drain/reload proxy in front of Uvicorn that tracks in-flight requests, returns `503 server_draining` with `Retry-After`, health-checks `/healthz` on the replacement backend, rolls back on failure, and reports `schema_hash` changes.
 
 ### 2. Auth, Discovery & OAuth 2.1 / PKCE
 * **Static & OAuth Bearer Auth:** `MCPAuthMiddleware` exempts `/`, `/healthz`, `/favicon.ico`, `/icon.png`, `/.well-known/*`, and `/oauth/*`, and enforces `hmac.compare_digest` checks on `MCP_AUTH_TOKEN` or ephemeral in-memory OAuth access tokens.
@@ -178,6 +178,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **Wired Session Recovery & Refresh-Token Verification (`192db6b`):** Demo the active `MCPSessionRecoveryMiddleware` (`409 session_expired_restart` + `X-MCP-Session-Recovery: user_permission_required`), `GET /mcp/session-recovery` registry queries, SQLite-backed `refresh_token` renewals across restarts, and `session_expired` / `reauth_required` audit logging in `audit_events` + `logs/audit.jsonl`.
 * **Liveness Check Without Workspace Approval (`session_info`):** Call `session_info()` to verify server health, `schema_hash`, `tool_count`, `write_lock`, and `db_path` before approving any workspace.
 * **Launcher Env Pinning (`BUILDER_MCP_DIR`):** Verify `start.bat` and `scripts\start-mcp.bat` export `BUILDER_MCP_DIR=%REPO_ROOT%` alongside `PYTHONPATH=%REPO_ROOT%src` across restarts.
+* **Graceful Drain & Hot-Swap Reload (`scripts\drain_supervisor.py`):** Run `scripts\start-supervisor.bat`, inspect `GET /_supervisor/status`, trigger `POST /_supervisor/reload` during a `src/` edit to watch in-flight requests drain (`503 server_draining` + `Retry-After`), confirm `/healthz` cutover + rollback safety, and check whether `schema_hash` changed.
 
 ---
 

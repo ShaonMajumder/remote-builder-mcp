@@ -2,3 +2,8 @@ fileignoreconfig:
 - filename: src/remote_builder_mcp/__init__.py
   checksum: a896209f39ef0ced5c71c4ca3087b32e7a7f8805738b316ced3841dd01d9ced1
 version: "1.0"
+
+fileignoreconfig:
+- filename: scripts/drain_supervisor.py
+  checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
+  ignore_detectors: [entropy]
