@@ -2331,9 +2331,8 @@ def main() -> None:
 
         if grant_type == "refresh_token":
             refresh_token = str(form.get("refresh_token", "")).strip()
-            with _STATE_LOCK:
-                record = _REFRESH_TOKENS.get(refresh_token)
-            if not record or record["client_id"] != client_id:
+            record = _is_valid_refresh_token(refresh_token, client_id)
+            if not record:
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             return JSONResponse(_issue_token_pair(client_id, record["scope"]))
 
@@ -2361,6 +2360,7 @@ def main() -> None:
     app.add_route("/", root_discovery, methods=["GET", "HEAD", "POST"])
     app.add_route("/healthz", healthz, methods=["GET"])
     app.add_route("/mcp/schema", schema_status, methods=["GET"])
+    app.add_route("/mcp/session-recovery", session_recovery_status, methods=["GET"])
     app.add_route("/mcp/notify-tools-changed", notify_tools_list_changed, methods=["POST"])
     app.add_route("/favicon.ico", serve_favicon_or_icon, methods=["GET", "HEAD"])
     app.add_route("/icon.png", serve_favicon_or_icon, methods=["GET", "HEAD"])
@@ -2376,6 +2376,7 @@ def main() -> None:
 
     if OAUTH_ENABLED:
         app.add_middleware(MCPAuthMiddleware)
+    app.add_middleware(MCPSessionRecoveryMiddleware)
     app.add_middleware(HTMLIconHeadMiddleware)
 
     if uvicorn is None:

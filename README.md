@@ -63,7 +63,7 @@ A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlet
 
 ### 1. Transport & Server Composition (`server.py`)
 * **Dual Transport & Card Version:** Supports `streamable-http` (default, via `mcp.streamable_http_app()` + Uvicorn) and `stdio` (`--stdio` or `--transport stdio`), bumping `_mcp_card()` version to `1.6.0` with `capabilities.tools.listChanged` and a deterministic `schema_hash`.
-* **Client-Side Schema Freeze Mitigation:** Exposes `GET /mcp/schema` (tool inventory + `schema_hash`), `POST /mcp/notify-tools-changed` (best-effort `notifications/tools/list_changed` broadcast across active sessions), and `schema_hash` / `tool_count` in `/healthz`. Because many chat clients still freeze a thread's `tools/list` on initial binding, clients that ignore `list_changed` must rebind or start a new thread after server restarts or connector toggles.
+* **Client-Side Schema Freeze Mitigation:** Exposes `GET /mcp/schema` (tool inventory + `schema_hash`), `GET /mcp/session-recovery` (SQLite session registry lookup + live-memory check), `POST /mcp/notify-tools-changed` (best-effort `notifications/tools/list_changed` broadcast across active sessions), and `schema_hash` / `tool_count` in `/healthz`. Because many chat clients still freeze a thread's `tools/list` on initial binding, clients that ignore `list_changed` must rebind or start a new thread after server restarts or connector toggles.
 
 ### Schema Fingerprint (`schema_hash`)
 A **schema fingerprint** is a short, deterministic hash (a 16-character SHA-256 prefix called `schema_hash`) computed from the server's registered MCP tool definitions—their names, descriptions, and parameter schemas.
@@ -174,6 +174,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **Guard & Tray Dashboard:** SQLite-persisted workspace approvals, `allowed_by_id` audit telemetry, instant grant revocation, and write-lock controls.
 * **Client-Side Schema Freeze & Hot-Swap Recovery:** Demonstrate why chat clients lock `tools/list` on thread binding, how the deterministic `schema_hash` fingerprint (16-char SHA-256 prefix over tool names, descriptions, and parameter schemas) from `GET /mcp/schema`, `/healthz`, or `/.well-known/mcp.json` detects drift and gates cache/rebind decisions after a restart or connector toggle, how `POST /mcp/notify-tools-changed` triggers `notifications/tools/list_changed`, and when to open a fresh thread/rebind.
 * **Restart-Safe Auth & User-Gated Session Recovery:** Show how SQLite-persisted `oauth_tokens` survive `server.py` restarts while `mcp_session_registry` and `MCPSessionRecoveryMiddleware` (`409 session_expired_restart`) require explicit user confirmation before dropping a cached `Mcp-Session-Id` and re-running `initialize` + `tools/list`.
+* **Wired Session Recovery & Refresh-Token Verification (`192db6b`):** Demo the active `MCPSessionRecoveryMiddleware` (`409 session_expired_restart` + `X-MCP-Session-Recovery: user_permission_required`), `GET /mcp/session-recovery` registry queries, and SQLite-backed `refresh_token` renewals across restarts.
 
 ---
 
