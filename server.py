@@ -1406,7 +1406,14 @@ def run_command(
     )
     proj_dir.mkdir(parents=True, exist_ok=True)
     if sys.platform.startswith("win"):
-        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
+        encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+        argv = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded,
+        ]
     else:
         argv = ["/bin/sh", "-c", command]
     proc = subprocess.run(
