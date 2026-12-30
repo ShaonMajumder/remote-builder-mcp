@@ -1,46 +1,52 @@
-# Robist Node Agent — Enrollment Bootstrap
+# Robist Node Agent — Windows installer and worker service
 
-This is the Phase 2 enrollment-only client. It is not yet the persistent worker service.
+The secondary PC runs a lightweight Windows service. It does not run another MCP server or Cloudflare Tunnel.
 
 ## Main PC workflow
 
-1. Start the existing main PC using `start.bat`.
-2. Open the tray dashboard → **Nodes** → **Add Computer**.
-3. Save the one-time `robist-node-invitation.json` file.
-4. Record the full SHA-256 coordinator fingerprint shown by the main dashboard.
-5. Securely transfer the invitation file to the intended secondary PC.
+1. Start the existing main PC with `start.bat`.
+2. Open tray dashboard → **Nodes** → **Add Computer**.
+3. Save the 10-minute, single-use `robist-node-invitation.json` file.
+4. Copy that invitation and `dist/RobistNodeSetup.exe` to the secondary PC.
+5. Keep the coordinator SHA-256 fingerprint displayed by the main dashboard available for verification.
 
-The invitation expires after 10 minutes, is single-use, and grants enrollment only. It does not grant command execution.
+## Secondary PC installation
 
-## Secondary PC enrollment (development bootstrap)
+1. Double-click `RobistNodeSetup.exe` and approve the normal Windows UAC prompt.
+2. Select the invitation JSON exported by the main PC.
+3. Enter the full coordinator fingerprint shown on the main dashboard. Do not copy the fingerprint from the invitation itself as the trust decision.
+4. The installer performs enrollment, waits for main-PC approval, migrates the device key to machine-scope DPAPI, installs the Windows service and configures bounded restart recovery.
+5. Approve the pending computer in the main PC's Nodes dashboard.
 
-The current development bootstrap requires Windows and Python with the repository requirements installed. This is temporary until the signed `RobistNodeSetup.exe` installer is delivered.
+The service runs as LocalSystem and stores its protected identity under `%ProgramData%\Robist\NodeAgent`. The installer does not copy the user-scoped DPAPI ciphertext unchanged: it decrypts it in the elevated user context and re-protects the key with machine-scope DPAPI before service startup. ProgramData ACLs are restricted to SYSTEM and Administrators.
 
-Run:
+## Transport
+
+- LAN-first discovery uses mDNS/DNS-SD service `_robist-builder._tcp.local.`.
+- Direct LAN sessions use TLS 1.3 mutual authentication with the worker client certificate issued by the main Node CA.
+- If LAN is unavailable, the agent sends certificate-bound, signed heartbeat messages over the existing HTTPS coordinator URL. The coordinator signs every heartbeat acknowledgement. Cloudflare terminates edge TLS, so the relay is application-authenticated and is not described as end-to-end mTLS.
+- Heartbeat interval is 15 seconds; the main registry marks a worker offline after 45 seconds without an authenticated heartbeat.
+- Remote commands, file operations, tests and GPU jobs remain disabled in this increment.
+
+## Build and signing
+
+From the repository root on Windows:
 
 ```powershell
-python enroll.py .\robist-node-invitation.json --verify-coordinator-fingerprint <SHA256_FROM_MAIN_DASHBOARD>
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-fleet-agent.ps1
 ```
 
-The fingerprint must be compared with the value shown on the main PC. Do not copy the fingerprint from the invitation itself as the trust decision.
+Outputs:
+- `dist\RobistNodeAgent.exe` — service executable.
+- `dist\RobistNodeSetup.exe` — self-contained installer.
+- `dist\build-info.json` — hashes and signing state.
 
-The client:
-- validates the coordinator certificate fingerprint and invitation signature;
-- validates the separate Node CA certificate;
-- creates a stable device ID and Ed25519 key locally;
-- protects the device private key using Windows DPAPI;
-- signs proof of private-key possession;
-- submits the enrollment request to the main PC;
-- waits for approval and verifies the signed provisioning envelope;
-- stores the worker certificate and public trust certificates locally.
-
-Default state directory: `%LOCALAPPDATA%\Robist\NodeAgent`. The enrollment bootstrap and future service must use a compatible Windows user identity for DPAPI key access; service-account migration requires a separately secured key-protection design.
+For production Authenticode signing, provision an organization-issued code-signing certificate with its private key in the CurrentUser or LocalMachine certificate store, set `ROBIST_SIGNING_CERT_THUMBPRINT`, and make `signtool.exe` available on PATH. The build script signs and verifies both executables. Without that certificate, the artifacts are unsigned development builds and must not be distributed as production-trusted installers.
 
 ## Current limitations
 
-- Enrollment and provisioning only; no persistent mTLS session or heartbeat.
-- No LAN discovery or Cloudflare relay fallback.
-- No Windows service, installer, tray UI, automatic updates or rollback.
-- No remote command, file, test, GPU or desktop execution.
-- Approved status is not Online status.
-- The coordinator currently uses a self-signed identity and explicit fingerprint-pinning ceremony. Production Robist-root-signed coordinator identity requires the separate offline trust-root signing operation.
+- Physical installation/service lifecycle and the initial three-PC acceptance run have not yet been completed.
+- A production Authenticode signature is blocked on the organization's code-signing certificate.
+- The coordinator still uses the explicit SHA-256 first-trust ceremony until the offline Robist trust-root signing ceremony is completed.
+- Remote execution is intentionally disabled; only authenticated status/heartbeat traffic is enabled.

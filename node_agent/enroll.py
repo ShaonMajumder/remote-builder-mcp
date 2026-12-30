@@ -138,7 +138,7 @@ def _load_device_key(state_dir: Path) -> Ed25519PrivateKey:
     return key
 
 
-def enroll(invitation_path: Path, expected_fingerprint: str, poll_seconds: int = 5) -> dict:
+def enroll(invitation_path: Path, expected_fingerprint: str, poll_seconds: int = 5, on_status=None) -> dict:
     bundle = json.loads(invitation_path.read_text(encoding="utf-8"))
     coordinator_pub = _verify_coordinator(bundle, expected_fingerprint)
     payload = bundle["payload"]
@@ -178,9 +178,15 @@ def enroll(invitation_path: Path, expected_fingerprint: str, poll_seconds: int =
             "capabilities": ["health", "file_read", "file_write", "pytest", "command_execution"],
             "hardware": {"cpu_count": os.cpu_count() or 0},
         })
-        print(f"Enrollment request: {enrollment.get('status')} ({node_id})")
+        message = f"Enrollment request: {enrollment.get('status')} ({node_id})"
+        print(message)
+        if on_status:
+            on_status(message)
     else:
-        print(f"Resuming existing enrollment: {existing.get('status')} ({node_id})")
+        message = f"Resuming existing enrollment: {existing.get('status')} ({node_id})"
+        print(message)
+        if on_status:
+            on_status(message)
     deadline = int(time.time()) + 900
     while time.time() < deadline:
         result = _post(coordinator_url + "/fleet/provision", {
@@ -222,11 +228,16 @@ def enroll(invitation_path: Path, expected_fingerprint: str, poll_seconds: int =
             (state_dir / "coordinator-certificate.pem").write_text(envelope["coordinator_certificate_pem"], encoding="ascii")
             (state_dir / "enrollment-state.json").write_text(json.dumps({
                 "node_id": node_id, "status": "approved", "remote_execution_enabled": False,
+                "coordinator_url": coordinator_url,
+                "coordinator_id": payload["coordinator_id"],
                 "certificate_expires_at": envelope["expires_at"],
             }, indent=2), encoding="utf-8")
             print("Approved by main PC. Device identity and certificate stored; worker transport is not enabled yet.")
             return {"node_id": node_id, "status": "approved", "state_dir": str(state_dir)}
-        print("Waiting for approval on main PC...")
+        message = "Waiting for approval on main PC..."
+        print(message)
+        if on_status:
+            on_status(message)
         time.sleep(max(2, min(15, poll_seconds)))
     raise EnrollmentError("Approval wait timed out. The pending request remains visible on the main PC.")
 

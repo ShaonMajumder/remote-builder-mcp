@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phase 1 implemented. Phase 2 main-coordinator enrollment and the enrollment-only Windows bootstrap client are implemented in this increment; signed installer, Windows service and persistent worker transport remain pending.
+**Status:** Phase 1 and Phase 2 enrollment foundation implemented. Phase 2 packaging/service and Phase 3 authenticated control channel are the current implementation increment; production Authenticode signing depends on an external code-signing certificate.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -14,7 +14,7 @@ The repository already contains the Phase 1 main-node foundation:
 - Nodes tab in the existing Tkinter tray dashboard.
 - Existing `start.bat`, MCP endpoint, workspace approval checks and write lock remain the operating foundation.
 
-The main PC remains the only online fleet member because the persistent worker transport is not implemented. Phase 2 now provides protected coordinator/Node CA identities, single-use signed invitations, enrollment proof-of-possession, pending-device registration, main-dashboard approval/rejection/revocation, worker certificate issuance, HTTP enrollment/provisioning endpoints, and an enrollment-only secondary Windows client. Approved workers remain `approved`, not `online`, until a later phase establishes authenticated mTLS transport. No remote job execution is enabled.
+The main PC remains the only execution-ready fleet member until a secondary agent establishes an authenticated session. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval and worker certificates. The current increment adds the packaged service and persistent authenticated control channel. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. No remote job execution is enabled.
 
 ### What remains
 
@@ -22,15 +22,15 @@ The main PC remains the only online fleet member because the persistent worker t
 |---|---|
 | Phase 0 — Architecture and security contract | Documented |
 | Phase 1 — Main-node foundation | Implemented |
-| Phase 2 — Coordinator identity, Node CA and enrollment bootstrap | In progress — main side and enrollment client implemented; signed installer/service pending |
-| Phase 3 — LAN discovery and authenticated relay | Pending |
+| Phase 2 — Coordinator identity, Node CA, installer and service | Implemented in code; production Authenticode signing and physical service acceptance pending |
+| Phase 3 — LAN discovery and authenticated relay | Implemented in code — mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
 | Phase 4 — Remote execution and fleet-wide MCP operations | Pending |
 | Phase 5 — Updates, revocation and recovery | Pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Next critical implementation:** finish Phase 2 by packaging and Authenticode-signing the enrollment client, installing it as a Windows service, and adding unattended startup/recovery. Then implement Phase 3 LAN discovery and persistent TLS 1.3 mTLS transport, followed by authenticated relay fallback. Remote execution must remain disabled until transport, policy parity and security tests pass.
+**Next implementation increment:** run the initial three-PC acceptance test (main PC, GPU PC and work laptop), validate Windows firewall/mDNS behavior, install/restart/uninstall the service, test LAN-to-relay switching and revocation, and obtain the organization's Authenticode certificate before production distribution. Remote execution remains disabled until policy parity and the full security acceptance suite pass.
 
 ---
 
@@ -93,7 +93,7 @@ On the main PC:
 4. Optionally choose a suggested role/policy, such as GPU workstation or development laptop.
 5. Click **Create installer** and download `RobistNodeSetup.exe`.
 
-The dashboard creates a short-lived, single-use enrollment invitation for this coordinator. The downloaded installer package includes that invitation and the coordinator's trusted bootstrap identity.
+The dashboard currently exports a short-lived, single-use enrollment invitation JSON. The operator transfers that JSON together with the separately built installer to the secondary PC; the installer asks the operator to enter the coordinator fingerprint displayed on the main dashboard. Per-invitation installer bundling and production Authenticode signing remain release work.
 
 The installer can be a common signed executable with a small signed per-invitation bootstrap payload. It does not need a unique compiled binary for every computer.
 
@@ -120,15 +120,14 @@ There is no terminal, Python setup, Git clone, IP entry, port configuration, cer
 
 The installer/agent automatically:
 
-1. Verifies the installer's Authenticode signature and the signed bootstrap invitation.
-2. Installs the lightweight agent and its Windows background service.
+1. Opens the exported invitation and asks the operator to verify the coordinator SHA-256 fingerprint shown on the main dashboard.
+2. Validates the coordinator certificate fingerprint and signed invitation.
 3. Generates a unique device key pair locally; the private key never leaves the new PC.
-4. Creates a stable node ID and gathers basic hardware/OS metadata.
-5. Discovers the intended main node over LAN.
-6. Verifies the main node's identity against the trust information embedded in the signed installer payload and the Robist trust root embedded in the official installer.
-7. Sends a signed enrollment request containing the device public key and invitation proof.
-8. Uses the authenticated Cloudflare relay automatically if direct LAN connectivity is unavailable.
-9. Waits for approval. It cannot execute jobs or access workspaces while pending.
+4. Sends the signed enrollment request and waits for approval on the main dashboard.
+5. After approval, validates the signed provisioning envelope and worker certificate.
+6. Migrates the device key from user DPAPI to machine-scope DPAPI and installs the Windows service.
+7. Discovers the main node over mDNS and opens a TLS 1.3 mTLS connection; if LAN is unavailable, uses signed HTTPS relay heartbeats.
+8. Reports health/connection status only. Remote execution is still disabled.
 
 If discovery fails, the agent continues retrying in the background and uses the relay path when available. A normal user should not need to troubleshoot this. A small optional status window may say **Finding main PC…** or **Waiting for approval**; it must not become a required setup wizard.
 
@@ -216,10 +215,10 @@ The existing `start.bat` remains the entry point. It starts the coordinator alon
 ### Secondary PC
 
 The installer deploys only:
-- the Robist Node Agent service;
-- its local protected device identity;
+- the Robist Node Agent Windows service;
+- its local DPAPI-protected device identity and public certificate chain;
 - a small local policy/configuration store;
-- signed update/recovery support;
+- bounded service recovery and agent logs;
 - optional tray status UI (not required for operation).
 
 The agent initiates all control connections outbound. It never accepts unauthenticated inbound execution requests.
@@ -651,7 +650,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Add the Nodes tab to the existing tray dashboard.
 - Preserve the existing `start.bat`, MCP endpoint, OAuth, workspace grants and write lock.
 
-### Phase 2 -- Main-controlled identity, enrollment and worker agent (in progress)
+### Phase 2 -- Main-controlled identity, enrollment and worker agent (implemented in code; signing/physical acceptance pending)
 **Implemented in this increment**
 - Protect separate coordinator identity and Node CA Ed25519 private keys with Windows DPAPI; persist public certificates only.
 - Use an explicit first-time SHA-256 fingerprint-pinning ceremony because the offline Robist trust-root signing infrastructure is not yet available. Do not describe the self-signed coordinator certificate as Robist-root-signed.
@@ -663,18 +662,19 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Add the Windows enrollment bootstrap at `node_agent/enroll.py`; it protects the worker private key with DPAPI, verifies the pinned coordinator identity and signed provisioning, and stores the issued certificate.
 
 **Still required to finish Phase 2**
-- Build and Authenticode-sign `RobistNodeSetup.exe`; remove the temporary Python bootstrap requirement.
-- Install and supervise the Node Agent as a Windows service with automatic start and bounded recovery.
+- Package `RobistNodeAgent.exe` and `RobistNodeSetup.exe` with PyInstaller; production-trusted Authenticode signing requires an externally provisioned code-signing certificate.
+- Install and supervise the Node Agent as a Windows service with automatic start, bounded SCM recovery and clean uninstall.
 - Add a robust invitation revoke/list UI and enrollment diagnostics.
 - Implement certificate renewal and secure re-pair/recovery procedures.
 - Complete independent security review and acceptance tests before production rollout.
 - Ensure all lifecycle management is initiated from the main PC; the secondary PC only installs/runs its agent.
 
-### Phase 3 -- Automatic connectivity and recovery
-- Add mDNS/DNS-SD and narrowly scoped fallback discovery.
-- Add outbound LAN TLS 1.3 mTLS control channel.
-- Add authenticated relay fallback through the main node's existing Cloudflare Tunnel.
-- Implement heartbeat, sleep/resume, reconnect, duplicate-session handling and service recovery.
+### Phase 3 -- Automatic connectivity and recovery (implemented in code; physical acceptance pending)
+- Advertise the main coordinator on LAN with mDNS/DNS-SD; discovery is a hint only.
+- Establish an outbound worker session authenticated by the issued client certificate and proof of private-key possession.
+- Use TLS 1.3 mutual authentication on direct LAN connections.
+- For Cloudflare HTTPS relay, use TLS to the edge plus end-to-end signed challenge/heartbeat messages; do not misrepresent edge-terminated TLS as end-to-end mTLS.
+- Implement heartbeat, sleep/resume, reconnect, duplicate-session handling, revocation enforcement and service recovery.
 
 ### Phase 4 -- Unified fleet execution
 - Add hardware inventory and health reporting.
@@ -798,4 +798,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phase 1 and the main-PC side of Phase 2 are implemented. The enrollment-only Windows bootstrap client is present. The persistent Node Agent service, signed installer, LAN discovery, mTLS transport, authenticated relay, remote execution, updates and full security release gate are not implemented yet.
+**Implementation boundary:** Phase 1, Phase 2 enrollment/packaging/service code and Phase 3 mDNS/TLS 1.3 mTLS/signed relay heartbeat are implemented and locally tested. Production Authenticode signing and physical three-PC acceptance remain pending. Remote execution remains disabled until policy parity and security acceptance tests pass.

@@ -2,7 +2,7 @@
 
 ## Architecture proposals
 
-- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- main-PC-controlled fleet architecture. Phase 1 is implemented; Phase 2 now includes coordinator/Node CA identities, signed single-use enrollment invitations, main-dashboard approval, and an enrollment-only Windows bootstrap client. LAN/mTLS worker transport and remote execution remain pending.
+- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- main-PC-controlled fleet architecture. Phase 1 and enrollment are implemented; secondary Windows service packaging, LAN TLS 1.3 mTLS, mDNS discovery and signed HTTPS relay heartbeats are now implemented in code. Production Authenticode signing and physical fleet acceptance remain pending; remote execution is disabled.
 
 
 
@@ -297,11 +297,13 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | `run_pytest` | Approved folder (read) | Run `pytest -q` using `.venv` if present |
 
-### Fleet enrollment (Phase 2)
+### Fleet enrollment and worker service (Phase 2/3)
 
-Fleet enrollment is controlled from the main PC's existing tray dashboard. Open **Nodes > Add Computer** to create a 10-minute, single-use invitation JSON. Transfer it securely to the secondary Windows PC, verify the full coordinator SHA-256 fingerprint against the value shown on the main dashboard, and run the temporary bootstrap described in [node_agent/README.md](node_agent/README.md). The pending device appears in the main Nodes list; use **Approve Selected** or **Reject / Revoke** there.
+After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. From the main PC's tray dashboard, open **Nodes > Add Computer** and export the 10-minute, single-use invitation. Copy the invitation and `dist/RobistNodeSetup.exe` to the secondary Windows PC. Double-click the installer, select the invitation, verify the full SHA-256 coordinator fingerprint shown on the main dashboard, and approve the pending node from the main PC. The installer migrates the worker key to machine-scope DPAPI and installs the automatic Windows service. See [node_agent/README.md](node_agent/README.md) for build and installation details.
 
-The enrollment endpoints are `POST /fleet/enroll` and `POST /fleet/provision`. `/fleet/enroll` requires the one-time invitation token and worker key-possession proof; `/fleet/provision` requires the same token and the node ID bound to that enrollment. Neither endpoint provides job execution. Approved nodes remain offline until Phase 3 mTLS transport is implemented. The production signed installer and Windows service are still pending.
+The main PC advertises `_robist-builder._tcp.local.` and accepts direct TLS 1.3 mTLS worker sessions on TCP 8766. If LAN is unavailable, the agent uses signed heartbeat messages through `POST /fleet/relay/heartbeat` over the existing HTTPS Cloudflare route. The relay uses end-to-end application signatures because Cloudflare terminates edge TLS. Heartbeats update online/offline status; remote command, file, test and GPU execution remain disabled.
+
+`RobistNodeSetup.exe` and `RobistNodeAgent.exe` currently build as unsigned development artifacts. Production Authenticode signing requires an organization-issued code-signing certificate; do not distribute these as production-trusted installers until signed and verified.
 
 
 

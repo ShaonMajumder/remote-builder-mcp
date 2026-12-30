@@ -179,6 +179,20 @@ def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
 def list_nodes(db_path: Path) -> list[dict[str, Any]]:
     ensure_schema(db_path)
     with _db(db_path) as conn:
+        now = int(time.time())
+        stale = conn.execute(
+            "SELECT node_id FROM fleet_nodes WHERE node_type='worker' AND status='online' AND last_seen_at < ?",
+            (now - 45,),
+        ).fetchall()
+        for item in stale:
+            conn.execute(
+                "UPDATE fleet_nodes SET status='offline',connection_path='' WHERE node_id=? AND status='online'",
+                (item["node_id"],),
+            )
+            conn.execute(
+                "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                (now, item["node_id"], "worker_disconnected", "heartbeat timeout"),
+            )
         rows = conn.execute(
             "SELECT * FROM fleet_nodes ORDER BY CASE node_type WHEN 'main' THEN 0 ELSE 1 END, nickname"
         ).fetchall()
@@ -197,11 +211,18 @@ def get_node(db_path: Path, node_id: str) -> dict[str, Any]:
 def local_health_check(db_path: Path, workspace_root: Path | None = None) -> dict[str, Any]:
     node = ensure_local_node(db_path, Path.cwd())
     workspace_ok = bool(workspace_root and workspace_root.is_dir())
+    transport_ready = False
+    try:
+        with socket.create_connection(("127.0.0.1", 8766), timeout=0.25):
+            transport_ready = True
+    except OSError:
+        pass
     checks = {
         "database": db_path.exists(),
         "workspace_root": workspace_ok,
         "main_worker": True,
-        "remote_transport": False,
+        "remote_transport": transport_ready,
+        "remote_execution": False,
     }
     return {
         "healthy": all(checks[name] for name in ("database", "workspace_root", "main_worker")),
@@ -211,6 +232,11 @@ def local_health_check(db_path: Path, workspace_root: Path | None = None) -> dic
         "status": node["status"],
         "checked_at": int(time.time()),
         "checks": checks,
-        "note": "Main-node local execution is available. Secondary-node transport is not implemented yet.",
+        "note": (
+            "Main-node local execution is available. Authenticated worker transport is listening; "
+            "remote execution remains disabled."
+            if transport_ready else
+            "Main-node local execution is available. Authenticated worker transport is not listening."
+        ),
         "hardware": node["hardware"],
     }

@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import time
 import uuid
@@ -178,6 +180,13 @@ def ensure_security_schema(db_path: Path) -> None:
                 revoked_at INTEGER,
                 FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS fleet_heartbeat_nonces (
+                nonce TEXT PRIMARY KEY,
+                node_id TEXT NOT NULL,
+                seen_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fleet_heartbeat_nonce_seen
+                ON fleet_heartbeat_nonces(seen_at);
             """
         )
         invite_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_pairing_invitations)")}
@@ -234,6 +243,7 @@ def ensure_identity(db_path: Path, identity_dir: Path) -> dict[str, Any]:
             .not_valid_before(now - timedelta(minutes=5))
             .not_valid_after(now + timedelta(days=3650))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
             .add_extension(x509.KeyUsage(
                 digital_signature=True, content_commitment=False, key_encipherment=False,
                 data_encipherment=False, key_agreement=False, key_cert_sign=True,
@@ -457,6 +467,7 @@ def approve_node(db_path: Path, identity_dir: Path, node_id: str, nickname: str 
             .not_valid_before(now_dt - timedelta(minutes=5))
             .not_valid_after(expiry_dt)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(identity["node_ca_key"].public_key()), critical=False)
             .add_extension(
                 x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"urn:robist:node:{node_id}")]),
                 critical=False,
@@ -595,4 +606,162 @@ def revoke_invitation(db_path: Path, invitation_id: str) -> dict[str, Any]:
             "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
             (int(time.time()), str(invite["coordinator_id"]) if invite else "", "enrollment_invitation_revoked", f"invitation_id={invitation_id}"),
         )
-    return {"invitation_id": invitation_id, "status": "revoked"}\n
+    return {"invitation_id": invitation_id, "status": "revoked"}
+
+def verify_worker_heartbeat(
+    db_path: Path,
+    identity_dir: Path,
+    node_id: str,
+    timestamp: int,
+    nonce: str,
+    certificate_pem: str,
+    signature_b64: str,
+    connection_path: str = "relay",
+) -> dict[str, Any]:
+    """Authenticate an HTTPS-relayed heartbeat using the approved worker certificate and key."""
+    now = int(time.time())
+    if abs(now - int(timestamp)) > 60:
+        raise FleetSecurityError("Heartbeat timestamp is outside the permitted window.")
+    if len(nonce) != 48 or any(ch not in "0123456789abcdef" for ch in nonce.lower()):
+        raise FleetSecurityError("Heartbeat nonce is malformed.")
+    identity = ensure_identity(db_path, identity_dir)
+    try:
+        cert = x509.load_pem_x509_certificate(certificate_pem.encode("ascii"))
+        ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
+        ca_public = ca_cert.public_key()
+        if not isinstance(ca_public, Ed25519PublicKey) or cert.issuer != ca_cert.subject:
+            raise FleetSecurityError("Worker certificate issuer is not the active Node CA.")
+        if not ca_cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+            raise FleetSecurityError("Configured Node CA certificate is not a CA.")
+        ca_public.verify(cert.signature, cert.tbs_certificate_bytes)
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        if f"urn:robist:node:{node_id}" not in san.get_values_for_type(x509.UniformResourceIdentifier):
+            raise FleetSecurityError("Worker certificate identity does not match node ID.")
+        eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+            raise FleetSecurityError("Worker certificate is not valid for client authentication.")
+        if cert.not_valid_before_utc.timestamp() > now or cert.not_valid_after_utc.timestamp() <= now:
+            raise FleetSecurityError("Worker certificate is expired or not yet valid.")
+        message = {
+            "protocol": "robist-fleet-heartbeat-v1",
+            "node_id": node_id,
+            "timestamp": int(timestamp),
+            "nonce": nonce,
+        }
+        signature = base64.b64decode(signature_b64, validate=True)
+    except FleetSecurityError:
+        raise
+    except Exception as exc:
+        raise FleetSecurityError("Worker heartbeat certificate or signature is malformed.") from exc
+
+    with _db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        node = conn.execute(
+            """SELECT n.*,c.certificate_pem,c.serial_number,c.expires_at AS credential_expires,
+                      c.revoked_at AS credential_revoked,k.public_key_pem
+               FROM fleet_nodes n
+               JOIN fleet_node_credentials c ON c.node_id=n.node_id
+               JOIN fleet_node_public_keys k ON k.node_id=n.node_id
+               WHERE n.node_id=?""",
+            (node_id,),
+        ).fetchone()
+        if not node or node["node_type"] != "worker":
+            raise FleetSecurityError("Unknown worker identity.")
+        if node["status"] not in ("approved", "online", "offline") or not node["trusted"] or node["revoked_at"]:
+            raise FleetSecurityError("Worker is not approved or has been revoked.")
+        if node["credential_revoked"] is not None or int(node["credential_expires"]) <= now:
+            raise FleetSecurityError("Worker credential has expired or been revoked.")
+        stored_cert = x509.load_pem_x509_certificate(str(node["certificate_pem"]).encode("ascii"))
+        if cert.serial_number != stored_cert.serial_number or cert.public_bytes(serialization.Encoding.DER) != stored_cert.public_bytes(serialization.Encoding.DER):
+            raise FleetSecurityError("Worker certificate does not match the coordinator registry.")
+        public_key = _load_public_key(str(node["public_key_pem"]))
+        cert_public = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        registry_public = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        if cert_public != registry_public:
+            raise FleetSecurityError("Worker certificate public key does not match the approved device key.")
+        try:
+            public_key.verify(signature, _canonical(message))
+        except Exception as exc:
+            raise FleetSecurityError("Worker heartbeat proof-of-possession failed.") from exc
+        conn.execute("DELETE FROM fleet_heartbeat_nonces WHERE seen_at < ?", (now - 300,))
+        try:
+            conn.execute(
+                "INSERT INTO fleet_heartbeat_nonces(nonce,node_id,seen_at) VALUES(?,?,?)",
+                (nonce, node_id, now),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise FleetSecurityError("Replayed heartbeat nonce.") from exc
+        changed = node["status"] != "online" or node["connection_path"] != connection_path
+        conn.execute(
+            "UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=? WHERE node_id=?",
+            (connection_path, now, node_id),
+        )
+        if changed:
+            conn.execute(
+                "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                (now, node_id, "worker_connected", f"authenticated {connection_path} heartbeat"),
+            )
+
+    signed_response = {
+        "protocol": "robist-fleet-heartbeat-ack-v1",
+        "node_id": node_id,
+        "nonce": nonce,
+        "timestamp": now,
+        "status": "approved",
+        "connection_path": connection_path,
+    }
+    signature = identity["identity_key"].sign(_canonical(signed_response))
+    return {
+        "signed_response": signed_response,
+        "coordinator_signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+
+
+def ensure_transport_certificate(db_path: Path, identity_dir: Path) -> dict[str, str]:
+    """Create/load a coordinator TLS server certificate signed by the fleet Node CA."""
+    identity = ensure_identity(db_path, identity_dir)
+    key_path = identity_dir / "coordinator_transport_key.dpapi"
+    cert_path = identity_dir / "coordinator_transport_certificate.pem"
+    key = _load_or_create_key(key_path)
+    if cert_path.exists():
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        cert_pub = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        key_pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        if cert_pub != key_pub:
+            raise FleetSecurityError("Coordinator transport key does not match its certificate.")
+    else:
+        now = _utc_now()
+        names: list[x509.GeneralName] = [
+            x509.UniformResourceIdentifier(f"urn:robist:coordinator:{identity['coordinator_id']}"),
+            x509.DNSName(socket.gethostname()),
+            x509.DNSName("localhost"),
+        ]
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                parsed = ipaddress.ip_address(ip)
+                if not parsed.is_loopback:
+                    names.append(x509.IPAddress(parsed))
+        except Exception:
+            pass
+        ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Coordinator {identity['coordinator_id'][:32]}")]))
+            .issuer_name(ca_cert.subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(identity["node_ca_key"].public_key()), critical=False)
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(identity["node_ca_key"], algorithm=None)
+        )
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return {
+        "certificate_path": str(cert_path),
+        "key_path": str(key_path),
+        "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+        "coordinator_id": identity["coordinator_id"],
+    }

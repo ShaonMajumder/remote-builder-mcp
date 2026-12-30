@@ -10,12 +10,26 @@ fileignoreconfig:
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
-    checksum: 13a10133ca611c8b11ce8482ad80fe1d5211f0e8fc9057194be86b99c2a327c7
+    checksum: e7c20ea204e9767dee09ac83742dd6da6be2ccc630f8182d7a3b7f310b51314a
   - filename: AGENT-fleet-phase2-enrollment.md
     checksum: 9eeb9312471a69dd674941675135546893e7d759d261ffd34d839d390835c84f
   - filename: tests/test_fleet_security.py
-    checksum: 306cf70ee21c09e3c57dbd46dea473bdce872a648dc4ee59e84c30e5cc05037d
+    checksum: 53f3dcdc46937c07934e75b835f0f0a3c5fab61645587c9e3546cee5239dccef
   - filename: node_agent/enroll.py
     checksum: a28173149ef611193110e1bbc0324e430a877007ac537404ce908435a6e8c655
   - filename: src/remote_builder_mcp/fleet_security.py
-    checksum: c4385410599fe7cd451fdee554aab2fcfc2160ce6c7381993e6be9bdb8ba2e71
+    checksum: b6739ca3bb572a2d8d61ed2683b098e579f4322c1d9379ac1108d4eed9b30ca5
+  - filename: node_agent/README.md
+    checksum: a38d3d67c3e2fea4226c85c21a2bff3725092dbe5dc72a55b700854ed2214ed3
+  - filename: FLEET_IMPLEMENTATION_STATUS.md
+    checksum: 187c13cbb4742ecd4862d0f32c2f236a510476b4eeb26c8643e321fa906ba30f
+  - filename: tests/test_fleet_transport.py
+    checksum: 96175a3ab4b808854b6985828eea8e1712a37f7fd000cc84e4446cf80d497556
+  - filename: AGENT-fleet-phase2-packaging-phase3-transport.md
+    checksum: bab153edb2c3883a29b38d38caec697617a1c5dfeccd508a035c7aa9fe2ffe4c
+  - filename: src/remote_builder_mcp/fleet_transport.py
+    checksum: 267ba13459724aa505caa98b12a5cdce99271f7a4d3498b2d63720f5efd934f4
+  - filename: node_agent/installer.py
+    checksum: c08170820db12da499c2737737ba230eca01d577655fea92b7023d95f7f88ec9
+  - filename: node_agent/agent.py
+    checksum: 9bd1f04d8775921a1bd885822ee3177f4c15151d0adb13243fd3ed37f943e60e

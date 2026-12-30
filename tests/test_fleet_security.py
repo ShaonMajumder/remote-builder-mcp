@@ -44,6 +44,22 @@ class FleetSecurityTests(unittest.TestCase):
         self.assertEqual(invitation["payload"]["coordinator_url"], "https://main.example")
         self.assertNotIn("token", invitation["payload"])
 
+    def test_transport_server_certificate_is_signed_by_node_ca(self):
+        material = fleet_security.ensure_transport_certificate(self.db, self.identity_dir)
+        server_cert = __import__("cryptography.x509", fromlist=["load_pem_x509_certificate"]).load_pem_x509_certificate(
+            Path(material["certificate_path"]).read_bytes()
+        )
+        ca_cert = __import__("cryptography.x509", fromlist=["load_pem_x509_certificate"]).load_pem_x509_certificate(
+            material["node_ca_certificate_pem"].encode("ascii")
+        )
+        self.assertEqual(server_cert.issuer, ca_cert.subject)
+        ca_cert.public_key().verify(server_cert.signature, server_cert.tbs_certificate_bytes)
+        san = server_cert.extensions.get_extension_for_class(
+            __import__("cryptography.x509", fromlist=["SubjectAlternativeName"]).SubjectAlternativeName
+        ).value
+        self.assertIn(f"urn:robist:coordinator:{fleet_security.ensure_identity(self.db, self.identity_dir)['coordinator_id']}",
+                      san.get_values_for_type(__import__("cryptography.x509", fromlist=["UniformResourceIdentifier"]).UniformResourceIdentifier))
+
     def test_worker_rejects_unpinned_coordinator_fingerprint(self):
         invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
         _verify_coordinator(invitation, invitation["coordinator_fingerprint_sha256"])
@@ -83,6 +99,76 @@ class FleetSecurityTests(unittest.TestCase):
         self.assertTrue(provision["approved"])
         self.assertEqual(provision["envelope"]["node_id"], node_id)
 
+    def test_signed_heartbeat_marks_worker_online_and_replay_is_rejected(self):
+        invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
+        key, node_id, public_pem, proof = self._worker(invitation)
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, public_pem, proof, "GPU-PC", "Windows 11",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        cert = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )["envelope"]["certificate_pem"]
+        now = int(__import__("time").time())
+        nonce = __import__("secrets").token_hex(24)
+        message = {
+            "protocol": "robist-fleet-heartbeat-v1",
+            "node_id": node_id,
+            "timestamp": now,
+            "nonce": nonce,
+        }
+        signature = base64.b64encode(key.sign(fleet_security._canonical(message))).decode("ascii")
+        result = fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, nonce, cert, signature, connection_path="lan"
+        )
+        self.assertEqual(result["signed_response"]["status"], "approved")
+        self.assertEqual(result["signed_response"]["connection_path"], "lan")
+        online_node = fleet_security.fleet.get_node(self.db, node_id)
+        self.assertEqual(online_node["status"], "online")
+        self.assertEqual(online_node["connection_path"], "lan")
+        with fleet_security._db(self.db) as conn:
+            conn.execute("UPDATE fleet_nodes SET last_seen_at=? WHERE node_id=?", (now - 60, node_id))
+        self.assertEqual(fleet_security.fleet.list_nodes(self.db)[1]["status"], "offline")
+        reconnect_nonce = __import__("secrets").token_hex(24)
+        reconnect_message = {
+            "protocol": "robist-fleet-heartbeat-v1",
+            "node_id": node_id,
+            "timestamp": now,
+            "nonce": reconnect_nonce,
+        }
+        reconnect_signature = base64.b64encode(key.sign(fleet_security._canonical(reconnect_message))).decode("ascii")
+        fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, reconnect_nonce, cert,
+            reconnect_signature, connection_path="lan",
+        )
+        self.assertEqual(fleet_security.fleet.get_node(self.db, node_id)["status"], "online")
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "Replayed"):
+            fleet_security.verify_worker_heartbeat(
+                self.db, self.identity_dir, node_id, now, nonce, cert, signature
+            )
+
+    def test_revoked_worker_cannot_send_heartbeat(self):
+        invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
+        key, node_id, public_pem, proof = self._worker(invitation)
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, public_pem, proof, "GPU-PC", "Windows 11",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        cert = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )["envelope"]["certificate_pem"]
+        fleet_security.revoke_node(self.db, node_id)
+        now = int(__import__("time").time())
+        nonce = __import__("secrets").token_hex(24)
+        message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id, "timestamp": now, "nonce": nonce}
+        signature = base64.b64encode(key.sign(fleet_security._canonical(message))).decode("ascii")
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "revoked"):
+            fleet_security.verify_worker_heartbeat(
+                self.db, self.identity_dir, node_id, now, nonce, cert, signature
+            )
+
     def test_invitation_is_single_use_and_revocation_blocks_provisioning(self):
         invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
         _, node_id, public_pem, proof = self._worker(invitation)
@@ -106,4 +192,4 @@ class FleetSecurityTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()\n
+    unittest.main()

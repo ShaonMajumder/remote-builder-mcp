@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet, fleet_security
+from . import fleet, fleet_security, fleet_transport
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1069,7 +1069,7 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
         if (
             path == "/"
             or path == "/healthz"
-            or path in ("/fleet/enroll", "/fleet/provision")
+            or path in ("/fleet/enroll", "/fleet/provision", "/fleet/relay/heartbeat")
             or path == "/favicon.ico"
             or path == "/icon.png"
             or path.startswith("/.well-known/")
@@ -1988,6 +1988,32 @@ def main() -> None:
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return JSONResponse({"error": f"Invalid provisioning request: {exc}"}, status_code=400)
 
+    async def fleet_relay_heartbeat(request: Request):
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > 16384:
+            return JSONResponse({"error": "Heartbeat request too large"}, status_code=413)
+        raw = await request.body()
+        if len(raw) > 16384:
+            return JSONResponse({"error": "Heartbeat request too large"}, status_code=413)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return JSONResponse({"error": "Heartbeat must be a JSON object"}, status_code=400)
+            result = fleet_security.verify_worker_heartbeat(
+                DB_PATH,
+                BASE_DIR / "logs" / "fleet_identity",
+                node_id=str(payload.get("node_id", "")),
+                timestamp=int(payload.get("timestamp", 0)),
+                nonce=str(payload.get("nonce", "")),
+                certificate_pem=str(payload.get("certificate_pem", "")),
+                signature_b64=str(payload.get("signature_b64", "")),
+            )
+            return JSONResponse(result)
+        except fleet_security.FleetSecurityError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"Invalid heartbeat: {exc}"}, status_code=400)
+
     async def root_discovery(request: Request):
         if request.method == "POST":
             return JSONResponse({"error": "Use /mcp for MCP JSON-RPC"}, status_code=405)
@@ -2178,6 +2204,7 @@ def main() -> None:
     app.add_route("/healthz", healthz, methods=["GET"])
     app.add_route("/fleet/enroll", fleet_enroll, methods=["POST"])
     app.add_route("/fleet/provision", fleet_provision, methods=["POST"])
+    app.add_route("/fleet/relay/heartbeat", fleet_relay_heartbeat, methods=["POST"])
     app.add_route("/mcp/schema", schema_status, methods=["GET"])
     app.add_route("/mcp/session-recovery", session_recovery_status, methods=["GET"])
     app.add_route("/mcp/notify-tools-changed", notify_tools_list_changed, methods=["POST"])
@@ -2200,6 +2227,13 @@ def main() -> None:
 
     if uvicorn is None:
         raise RuntimeError("uvicorn is required for streamable-http transport")
+    try:
+        fleet_transport.start_transport(
+            DB_PATH,
+            BASE_DIR / "logs" / "fleet_identity",
+        )
+    except Exception as exc:
+        print(f"[fleet] Unable to start authenticated LAN transport: {exc}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

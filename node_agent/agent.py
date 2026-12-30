@@ -1,0 +1,241 @@
+"""Persistent Robist secondary-node agent service (heartbeat-only; no job execution)."""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import random
+import socket
+import ssl
+import threading
+import time
+import urllib.request
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.x509.oid import NameOID
+
+
+def state_dir() -> Path:
+    base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+    return base / "Robist" / "NodeAgent"
+
+
+def _dpapi_unprotect(raw: bytes) -> bytes:
+    from node_agent.enroll import _dpapi
+    return _dpapi(raw, False)
+
+
+def _canonical(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _load_identity(path: Path):
+    state = json.loads((path / "enrollment-state.json").read_text(encoding="utf-8"))
+    node_id = str(state["node_id"])
+    cert = x509.load_pem_x509_certificate((path / "worker-certificate.pem").read_bytes())
+    ca_cert = x509.load_pem_x509_certificate((path / "node-ca-certificate.pem").read_bytes())
+    coordinator_cert = x509.load_pem_x509_certificate((path / "coordinator-certificate.pem").read_bytes())
+    key = Ed25519PrivateKey.from_private_bytes(_dpapi_unprotect((path / "device-key.dpapi").read_bytes()))
+    cert_pub = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    key_pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if cert_pub != key_pub:
+        raise RuntimeError("Worker private key does not match its approved certificate.")
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    if f"urn:robist:node:{node_id}" not in san.get_values_for_type(x509.UniformResourceIdentifier):
+        raise RuntimeError("Worker certificate node identity mismatch.")
+    return state, key, cert, ca_cert, coordinator_cert
+
+
+def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: str,
+                     coordinator_cert: x509.Certificate) -> None:
+    now = int(time.time())
+    nonce = os.urandom(24).hex()
+    message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id, "timestamp": now, "nonce": nonce}
+    signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
+    payload = {**message, "certificate_pem": cert_pem, "signature_b64": signature}
+    request = urllib.request.Request(
+        url.rstrip("/") + "/fleet/relay/heartbeat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=12) as response:
+        result = json.loads(response.read(16384).decode("utf-8"))
+    signed = result.get("signed_response")
+    if not isinstance(signed, dict):
+        raise RuntimeError("Coordinator response is missing its signed envelope.")
+    coordinator_pub = coordinator_cert.public_key()
+    if not isinstance(coordinator_pub, Ed25519PublicKey):
+        raise RuntimeError("Unsupported coordinator identity key.")
+    coordinator_pub.verify(base64.b64decode(result["coordinator_signature_b64"], validate=True), _canonical(signed))
+    if (signed.get("protocol") != "robist-fleet-heartbeat-ack-v1"
+            or signed.get("node_id") != node_id or signed.get("nonce") != nonce
+            or signed.get("status") != "approved" or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
+        raise RuntimeError("Coordinator heartbeat response identity/status mismatch.")
+
+
+
+
+def _discover_lan(coordinator_id: str, timeout: float = 3.0) -> tuple[str, int] | None:
+    try:
+        from zeroconf import IPVersion, ServiceBrowser, ServiceListener, Zeroconf
+    except ImportError:
+        return None
+    found = []
+    ready = threading.Event()
+
+    class Listener(ServiceListener):
+        def add_service(self, zc, service_type, name):
+            info = zc.get_service_info(service_type, name, timeout=1500)
+            if not info:
+                return
+            props = {k.decode("utf-8"): v.decode("utf-8") for k, v in info.properties.items()}
+            if props.get("coordinator_id") != coordinator_id:
+                return
+            addresses = info.parsed_addresses(version=IPVersion.V4Only)
+            if addresses:
+                found.append((addresses[0], int(info.port)))
+                ready.set()
+
+        def update_service(self, zc, service_type, name):
+            self.add_service(zc, service_type, name)
+
+        def remove_service(self, zc, service_type, name):
+            return
+
+    zc = Zeroconf(ip_version=IPVersion.V4Only)
+    browser = ServiceBrowser(zc, "_robist-builder._tcp.local.", Listener())
+    try:
+        ready.wait(timeout)
+        return found[0] if found else None
+    finally:
+        browser.cancel()
+        zc.close()
+
+
+def _verify_coordinator_tls(peer_der: bytes, coordinator_id: str) -> None:
+    cert = x509.load_der_x509_certificate(peer_der)
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    expected = f"urn:robist:coordinator:{coordinator_id}"
+    if expected not in san.get_values_for_type(x509.UniformResourceIdentifier):
+        raise RuntimeError("LAN TLS endpoint is not the pinned main coordinator.")
+
+
+def _temporary_worker_key(state_path: Path, key: Ed25519PrivateKey) -> Path:
+    import tempfile
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    handle = tempfile.NamedTemporaryFile(prefix="robist-worker-", suffix=".pem", dir=state_path, delete=False)
+    try:
+        handle.write(pem)
+        return Path(handle.name)
+    finally:
+        handle.close()
+
+
+def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25519PrivateKey,
+                 cert: x509.Certificate, ca_cert: x509.Certificate, coordinator_cert: x509.Certificate) -> bool:
+    endpoint = _discover_lan(str(state["coordinator_id"]))
+    if not endpoint:
+        return False
+    host, port = endpoint
+    context = ssl.create_default_context(
+        ssl.Purpose.SERVER_AUTH,
+        cadata=ca_cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+    )
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.check_hostname = False
+    key_path = _temporary_worker_key(path, key)
+    try:
+        context.load_cert_chain(
+            certfile=str(path / "worker-certificate.pem"),
+            keyfile=str(key_path),
+        )
+    finally:
+        key_path.unlink(missing_ok=True)
+    raw = socket.create_connection((host, port), timeout=8)
+    with context.wrap_socket(raw, server_hostname=host) as channel:
+        peer = channel.getpeercert(binary_form=True)
+        if not peer:
+            raise RuntimeError("Main coordinator did not present its TLS certificate.")
+        _verify_coordinator_tls(peer, str(state["coordinator_id"]))
+        reader = channel.makefile("rb")
+        writer = channel.makefile("wb")
+        coordinator_pub = coordinator_cert.public_key()
+        if not isinstance(coordinator_pub, Ed25519PublicKey):
+            raise RuntimeError("Unsupported coordinator signing key.")
+        while not stop_event.is_set():
+            now = int(time.time())
+            nonce = os.urandom(24).hex()
+            message = {
+                "protocol": "robist-fleet-heartbeat-v1",
+                "node_id": state["node_id"],
+                "timestamp": now,
+                "nonce": nonce,
+            }
+            signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
+            writer.write(json.dumps({"timestamp": now, "nonce": nonce, "signature_b64": signature}).encode("utf-8") + b"\\n")
+            writer.flush()
+            line = reader.readline(16385)
+            if not line or len(line) > 16384:
+                raise RuntimeError("Main coordinator closed the LAN worker channel.")
+            result = json.loads(line.decode("utf-8"))
+            signed = result["signed_response"]
+            coordinator_pub.verify(
+                base64.b64decode(result["coordinator_signature_b64"], validate=True),
+                _canonical(signed),
+            )
+            if (signed.get("protocol") != "robist-fleet-heartbeat-ack-v1"
+                    or signed.get("node_id") != state["node_id"] or signed.get("nonce") != nonce
+                    or signed.get("status") != "approved" or signed.get("connection_path") != "lan"
+                    or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
+                raise RuntimeError("Main coordinator LAN heartbeat acknowledgement is invalid.")
+            stop_event.wait(15.0)
+    return True
+
+def run_agent(stop_event: threading.Event) -> None:
+    path = state_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path / "agent.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(message)s")
+    logger = logging.getLogger("robist.node_agent")
+    state, key, cert, ca_cert, coordinator_cert = _load_identity(path)
+    logger.info("Node Agent started for node %s", state.get("node_id"))
+    if state.get("status") != "approved":
+        raise RuntimeError("This worker is not approved.")
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    coordinator_url = str(state.get("coordinator_url") or "https://builder-mcp.robist.com").rstrip("/")
+    coordinator_id = str(state.get("coordinator_id") or "")
+    if not coordinator_id:
+        common_names = coordinator_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        prefix = "Robist Coordinator "
+        if common_names and common_names[0].value.startswith(prefix):
+            coordinator_id = common_names[0].value[len(prefix):]
+            state["coordinator_id"] = coordinator_id
+            state["coordinator_url"] = coordinator_url
+            (path / "enrollment-state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+    if not coordinator_id:
+        raise RuntimeError("Coordinator identity is missing. Re-pair this worker from the main PC.")
+    delay = 3.0
+    while not stop_event.is_set():
+        try:
+            if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert):
+                delay = 3.0
+                continue
+        except Exception as exc:
+            logger.info("LAN channel unavailable; trying HTTPS relay: %s", exc)
+        try:
+            _relay_heartbeat(coordinator_url, state["node_id"], key, cert_pem, coordinator_cert)
+            delay = 10.0
+            stop_event.wait(15.0)
+        except Exception as exc:
+            logger.warning("Coordinator heartbeat failed: %s", exc)
+            stop_event.wait(delay + random.uniform(0, min(delay * 0.25, 5.0)))
+            delay = min(delay * 2.0, 60.0)\n
