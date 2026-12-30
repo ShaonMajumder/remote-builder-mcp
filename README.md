@@ -2,7 +2,7 @@
 
 ## Architecture proposals
 
-- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- proposed hub-and-spoke design for LAN discovery, secure node pairing, Cloudflare relay fallback, fleet visibility in the tray dashboard, MCP routing, and operator procedures. Documentation only; implementation is not yet started.
+- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- main-PC-controlled fleet architecture. Phase 1 is implemented; Phase 2 now includes coordinator/Node CA identities, signed single-use enrollment invitations, main-dashboard approval, and an enrollment-only Windows bootstrap client. LAN/mTLS worker transport and remote execution remain pending.
 
 
 
@@ -296,6 +296,12 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `run_command` | Write-approved + denylist | Execute PowerShell (`-EncodedCommand`) or `/bin/sh` with timeout and output cap |
 
 | `run_pytest` | Approved folder (read) | Run `pytest -q` using `.venv` if present |
+
+### Fleet enrollment (Phase 2)
+
+Fleet enrollment is controlled from the main PC's existing tray dashboard. Open **Nodes > Add Computer** to create a 10-minute, single-use invitation JSON. Transfer it securely to the secondary Windows PC, verify the full coordinator SHA-256 fingerprint against the value shown on the main dashboard, and run the temporary bootstrap described in [node_agent/README.md](node_agent/README.md). The pending device appears in the main Nodes list; use **Approve Selected** or **Reject / Revoke** there.
+
+The enrollment endpoints are `POST /fleet/enroll` and `POST /fleet/provision`. `/fleet/enroll` requires the one-time invitation token and worker key-possession proof; `/fleet/provision` requires the same token and the node ID bound to that enrollment. Neither endpoint provides job execution. Approved nodes remain offline until Phase 3 mTLS transport is implemented. The production signed installer and Windows service are still pending.
 
 
 

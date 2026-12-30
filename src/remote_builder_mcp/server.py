@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet
+from . import fleet, fleet_security
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1069,6 +1069,7 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
         if (
             path == "/"
             or path == "/healthz"
+            or path in ("/fleet/enroll", "/fleet/provision")
             or path == "/favicon.ico"
             or path == "/icon.png"
             or path.startswith("/.well-known/")
@@ -1933,6 +1934,60 @@ def main() -> None:
     mcp.settings.port = args.port
     app = mcp.streamable_http_app()
 
+    async def fleet_enroll(request: Request):
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > 65536:
+            return JSONResponse({"error": "Enrollment request too large"}, status_code=413)
+        raw = await request.body()
+        if len(raw) > 65536:
+            return JSONResponse({"error": "Enrollment request too large"}, status_code=413)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return JSONResponse({"error": "Enrollment request must be a JSON object"}, status_code=400)
+            result = fleet_security.submit_enrollment(
+                DB_PATH,
+                BASE_DIR / "logs" / "fleet_identity",
+                invitation_id=str(payload.get("invitation_id", "")),
+                token=str(payload.get("token", "")),
+                node_id=str(payload.get("node_id", "")),
+                public_key_pem=str(payload.get("public_key_pem", "")),
+                proof_signature_b64=str(payload.get("proof_signature_b64", "")),
+                hostname=str(payload.get("hostname", "")),
+                platform_name=str(payload.get("platform", "")),
+                capabilities=payload.get("capabilities") if isinstance(payload.get("capabilities"), list) else [],
+                hardware=payload.get("hardware") if isinstance(payload.get("hardware"), dict) else {},
+            )
+            return JSONResponse(result, status_code=202)
+        except fleet_security.FleetSecurityError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"Invalid enrollment request: {exc}"}, status_code=400)
+
+    async def fleet_provision(request: Request):
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > 16384:
+            return JSONResponse({"error": "Provisioning request too large"}, status_code=413)
+        raw = await request.body()
+        if len(raw) > 16384:
+            return JSONResponse({"error": "Provisioning request too large"}, status_code=413)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return JSONResponse({"error": "Provisioning request must be a JSON object"}, status_code=400)
+            result = fleet_security.get_enrollment_provisioning(
+                DB_PATH,
+                BASE_DIR / "logs" / "fleet_identity",
+                invitation_id=str(payload.get("invitation_id", "")),
+                token=str(payload.get("token", "")),
+                node_id=str(payload.get("node_id", "")),
+            )
+            return JSONResponse(result)
+        except fleet_security.FleetSecurityError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"Invalid provisioning request: {exc}"}, status_code=400)
+
     async def root_discovery(request: Request):
         if request.method == "POST":
             return JSONResponse({"error": "Use /mcp for MCP JSON-RPC"}, status_code=405)
@@ -2121,6 +2176,8 @@ def main() -> None:
 
     app.add_route("/", root_discovery, methods=["GET", "HEAD", "POST"])
     app.add_route("/healthz", healthz, methods=["GET"])
+    app.add_route("/fleet/enroll", fleet_enroll, methods=["POST"])
+    app.add_route("/fleet/provision", fleet_provision, methods=["POST"])
     app.add_route("/mcp/schema", schema_status, methods=["GET"])
     app.add_route("/mcp/session-recovery", session_recovery_status, methods=["GET"])
     app.add_route("/mcp/notify-tools-changed", notify_tools_list_changed, methods=["POST"])

@@ -6,4 +6,16 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 1e8e869da82b4276eac31fbea5a1b91526162f3e979fd58f9a761ed3440afb7a
+    checksum: f33a8057897b743a12412b2119ee64dea7afcdfcade88046f7a1e43627923eef
+  - filename: .env.example
+    checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
+  - filename: src/remote_builder_mcp/server.py
+    checksum: 13a10133ca611c8b11ce8482ad80fe1d5211f0e8fc9057194be86b99c2a327c7
+  - filename: AGENT-fleet-phase2-enrollment.md
+    checksum: 9eeb9312471a69dd674941675135546893e7d759d261ffd34d839d390835c84f
+  - filename: tests/test_fleet_security.py
+    checksum: 306cf70ee21c09e3c57dbd46dea473bdce872a648dc4ee59e84c30e5cc05037d
+  - filename: node_agent/enroll.py
+    checksum: a28173149ef611193110e1bbc0324e430a877007ac537404ce908435a6e8c655
+  - filename: src/remote_builder_mcp/fleet_security.py
+    checksum: c4385410599fe7cd451fdee554aab2fcfc2160ce6c7381993e6be9bdb8ba2e71

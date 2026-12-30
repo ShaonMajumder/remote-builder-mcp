@@ -1,0 +1,598 @@
+"""Main-PC cryptographic identity, enrollment invitations and worker certificates.
+
+Private keys are DPAPI-protected on Windows and never stored in SQLite.
+This module deliberately does not establish a worker as online: that requires
+the later authenticated mTLS transport phase.
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from ctypes import wintypes
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.x509.oid import NameOID
+
+from . import fleet
+
+
+class FleetSecurityError(ValueError):
+    pass
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+
+def _blob(raw: bytes) -> tuple[_DataBlob, Any]:
+    buf = ctypes.create_string_buffer(raw)
+    return _DataBlob(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte))), buf
+
+
+def _dpapi(raw: bytes, *, protect: bool) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("Fleet private-key protection currently requires Windows DPAPI.")
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    blob_ptr = ctypes.POINTER(_DataBlob)
+    crypt32.CryptProtectData.argtypes = [
+        blob_ptr, wintypes.LPCWSTR, blob_ptr, wintypes.LPVOID, wintypes.LPVOID,
+        wintypes.DWORD, blob_ptr,
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    crypt32.CryptUnprotectData.argtypes = [
+        blob_ptr, ctypes.POINTER(wintypes.LPWSTR), blob_ptr, wintypes.LPVOID,
+        wintypes.LPVOID, wintypes.DWORD, blob_ptr,
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    source, source_buf = _blob(raw)
+    target = _DataBlob()
+    if protect:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(source), "Robist Fleet Key", None, None, None, 0, ctypes.byref(target)
+        )
+    else:
+        description = wintypes.LPWSTR()
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(source), ctypes.byref(description), None, None, None, 0, ctypes.byref(target)
+        )
+        if description:
+            kernel32.LocalFree(ctypes.cast(description, wintypes.HLOCAL))
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(target.pbData, target.cbData)
+    finally:
+        kernel32.LocalFree(target.pbData)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _private_bytes(key: Ed25519PrivateKey) -> bytes:
+    return key.private_bytes(
+        serialization.Encoding.Raw,
+        serialization.PrivateFormat.Raw,
+        serialization.NoEncryption(),
+    )
+
+
+def _load_or_create_key(path: Path) -> Ed25519PrivateKey:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        raw = _dpapi(path.read_bytes(), protect=False)
+        return Ed25519PrivateKey.from_private_bytes(raw)
+    key = Ed25519PrivateKey.generate()
+    protected = _dpapi(_private_bytes(key), protect=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_bytes(protected)
+    os.replace(temp, path)
+    return key
+
+
+def _pem_public(key: Ed25519PublicKey) -> str:
+    return key.public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+
+
+def _load_public_key(pem: str) -> Ed25519PublicKey:
+    key = serialization.load_pem_public_key(pem.encode("ascii"))
+    if not isinstance(key, Ed25519PublicKey):
+        raise FleetSecurityError("Only Ed25519 worker keys are supported.")
+    return key
+
+
+def _canonical(value: dict[str, Any]) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def _db(db_path: Path):
+    conn = _connect(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ensure_security_schema(db_path: Path) -> None:
+    fleet.ensure_schema(db_path)
+    with _db(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS fleet_pairing_invitations (
+                invitation_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                coordinator_id TEXT NOT NULL,
+                challenge_nonce TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                consumed_at INTEGER,
+                enrolled_node_id TEXT,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_fleet_invites_expiry
+                ON fleet_pairing_invitations(expires_at, consumed_at, revoked_at);
+            CREATE TABLE IF NOT EXISTS fleet_node_public_keys (
+                node_id TEXT PRIMARY KEY,
+                public_key_pem TEXT NOT NULL,
+                FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS fleet_node_credentials (
+                node_id TEXT PRIMARY KEY,
+                certificate_pem TEXT NOT NULL,
+                serial_number TEXT NOT NULL UNIQUE,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
+            );
+            """
+        )
+        invite_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_pairing_invitations)")}
+        if "enrolled_node_id" not in invite_columns:
+            conn.execute("ALTER TABLE fleet_pairing_invitations ADD COLUMN enrolled_node_id TEXT")
+
+
+def ensure_identity(db_path: Path, identity_dir: Path) -> dict[str, Any]:
+    ensure_security_schema(db_path)
+    with _db(db_path) as conn:
+        local_id_row = conn.execute(
+            "SELECT setting_value FROM fleet_settings WHERE setting_name='local_node_id'"
+        ).fetchone()
+    if local_id_row:
+        main = fleet.get_node(db_path, str(local_id_row["setting_value"]))
+    else:
+        main = fleet.ensure_local_node(db_path, identity_dir.parent.parent)
+    coordinator_key = _load_or_create_key(identity_dir / "coordinator_identity.dpapi")
+    ca_key = _load_or_create_key(identity_dir / "node_ca_signing.dpapi")
+    coordinator_cert_path = identity_dir / "coordinator_identity.pem"
+    ca_cert_path = identity_dir / "node_ca_certificate.pem"
+    now = _utc_now()
+
+    if coordinator_cert_path.exists():
+        coordinator_cert = x509.load_pem_x509_certificate(coordinator_cert_path.read_bytes())
+    else:
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Coordinator {main['node_id']}")])
+        coordinator_cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject).issuer_name(subject)
+            .public_key(coordinator_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                crl_sign=False, encipher_only=None, decipher_only=None,
+            ), critical=True)
+            .sign(coordinator_key, algorithm=None)
+        )
+        coordinator_cert_path.write_bytes(coordinator_cert.public_bytes(serialization.Encoding.PEM))
+
+    if ca_cert_path.exists():
+        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+    else:
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Node CA {main['node_id']}")])
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject).issuer_name(subject)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=True, encipher_only=None, decipher_only=None,
+            ), critical=True)
+            .sign(ca_key, algorithm=None)
+        )
+        ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+    if coordinator_cert.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ) != coordinator_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ):
+        raise FleetSecurityError("Coordinator identity key does not match its certificate.")
+    if ca_cert.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ) != ca_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ):
+        raise FleetSecurityError("Node CA signing key does not match its certificate.")
+    if ca_cert.subject != ca_cert.issuer or not ca_cert.extensions.get_extension_for_class(
+        x509.BasicConstraints
+    ).value.ca:
+        raise FleetSecurityError("Node CA certificate is not a valid self-signed CA.")
+    ca_key.public_key().verify(ca_cert.signature, ca_cert.tbs_certificate_bytes)
+    coordinator_key.public_key().verify(
+        coordinator_cert.signature, coordinator_cert.tbs_certificate_bytes
+    )
+    coordinator_pem = coordinator_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    fingerprint = coordinator_cert.fingerprint(hashes.SHA256()).hex()
+    return {
+        "coordinator_id": main["node_id"],
+        "coordinator_certificate_pem": coordinator_pem,
+        "coordinator_fingerprint_sha256": fingerprint,
+        "node_ca_certificate_pem": ca_pem,
+        "node_ca_fingerprint_sha256": ca_cert.fingerprint(hashes.SHA256()).hex(),
+        "identity_key": coordinator_key,
+        "node_ca_key": ca_key,
+    }
+
+
+def create_invitation(
+    db_path: Path,
+    identity_dir: Path,
+    ttl_seconds: int = 600,
+    coordinator_url: str = "",
+) -> dict[str, Any]:
+    if not 60 <= int(ttl_seconds) <= 900:
+        raise FleetSecurityError("Invitation TTL must be between 60 and 900 seconds.")
+    coordinator_url = coordinator_url.rstrip("/")
+    parsed_url = urlparse(coordinator_url)
+    if not parsed_url.netloc or (
+        parsed_url.scheme != "https" and parsed_url.hostname not in ("127.0.0.1", "localhost")
+    ):
+        raise FleetSecurityError("Coordinator URL must use HTTPS (HTTP is allowed only for localhost testing).")
+    identity = ensure_identity(db_path, identity_dir)
+    invitation_id = str(uuid.uuid4())
+    token = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    now = int(time.time())
+    expires = now + int(ttl_seconds)
+    payload = {
+        "protocol": "robist-node-enrollment-v1",
+        "coordinator_url": coordinator_url.rstrip("/"),
+        "invitation_id": invitation_id,
+        "coordinator_id": identity["coordinator_id"],
+        "created_at": now,
+        "expires_at": expires,
+        "challenge_nonce": nonce,
+        "coordinator_certificate_pem": identity["coordinator_certificate_pem"],
+        "coordinator_fingerprint_sha256": identity["coordinator_fingerprint_sha256"],
+        "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+        "node_ca_fingerprint_sha256": identity["node_ca_fingerprint_sha256"],
+    }
+    signature = identity["identity_key"].sign(_canonical(payload))
+    with _db(db_path) as conn:
+        conn.execute(
+            """INSERT INTO fleet_pairing_invitations
+            (invitation_id,token_hash,coordinator_id,challenge_nonce,created_at,expires_at)
+            VALUES(?,?,?,?,?,?)""",
+            (invitation_id, hashlib.sha256(token.encode()).hexdigest(), identity["coordinator_id"], nonce, now, expires),
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, identity["coordinator_id"], "enrollment_invitation_created", f"invitation_id={invitation_id} expires_at={expires}"),
+        )
+    return {
+        "invitation_id": invitation_id,
+        "token": token,
+        "payload": payload,
+        "coordinator_signature_b64": base64.b64encode(signature).decode("ascii"),
+        "coordinator_fingerprint_sha256": identity["coordinator_fingerprint_sha256"],
+        "expires_at": expires,
+        "warning": "Enrollment-only bearer token. Transfer securely. Approval is still required; this invitation grants no execution access.",
+    }
+
+
+def verify_invitation_bundle(bundle: dict[str, Any]) -> bool:
+    payload = bundle.get("payload")
+    if not isinstance(payload, dict) or payload.get("protocol") != "robist-node-enrollment-v1":
+        raise FleetSecurityError("Unsupported enrollment invitation.")
+    cert = x509.load_pem_x509_certificate(payload["coordinator_certificate_pem"].encode("ascii"))
+    fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+    if not secrets.compare_digest(fingerprint, str(payload.get("coordinator_fingerprint_sha256", ""))):
+        raise FleetSecurityError("Coordinator certificate fingerprint mismatch.")
+    pub = cert.public_key()
+    if not isinstance(pub, Ed25519PublicKey):
+        raise FleetSecurityError("Unsupported coordinator identity key.")
+    signature = base64.b64decode(bundle["coordinator_signature_b64"], validate=True)
+    pub.verify(signature, _canonical(payload))
+    if int(payload["expires_at"]) < int(time.time()):
+        raise FleetSecurityError("Enrollment invitation has expired.")
+    return True
+
+
+def submit_enrollment(
+    db_path: Path,
+    identity_dir: Path,
+    invitation_id: str,
+    token: str,
+    node_id: str,
+    public_key_pem: str,
+    proof_signature_b64: str,
+    hostname: str,
+    platform_name: str,
+    capabilities: list[str] | None = None,
+    hardware: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ensure_security_schema(db_path)
+    if not token or not invitation_id:
+        raise FleetSecurityError("Invitation credentials are required.")
+    hostname = str(hostname).strip()[:255]
+    platform_name = str(platform_name).strip()[:128]
+    if not hostname or not platform_name:
+        raise FleetSecurityError("Worker hostname and platform are required.")
+    capabilities = [str(item)[:64] for item in (capabilities or [])[:32] if str(item).strip()]
+    hardware = hardware if isinstance(hardware, dict) else {}
+    pub = _load_public_key(public_key_pem)
+    with _db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM fleet_pairing_invitations WHERE invitation_id=?", (invitation_id,)
+        ).fetchone()
+        if not row:
+            raise FleetSecurityError("Unknown invitation.")
+        now = int(time.time())
+        if row["revoked_at"] is not None or row["consumed_at"] is not None or row["expires_at"] < now:
+            raise FleetSecurityError("Invitation is expired, revoked or already used.")
+        expected = hashlib.sha256(token.encode()).hexdigest()
+        if not secrets.compare_digest(expected, row["token_hash"]):
+            raise FleetSecurityError("Invalid invitation token.")
+        nonce = str(row["challenge_nonce"])
+        try:
+            proof = base64.b64decode(proof_signature_b64, validate=True)
+            pub.verify(proof, f"{invitation_id}:{nonce}".encode("utf-8"))
+        except Exception as exc:
+            raise FleetSecurityError("Worker key-possession proof failed.") from exc
+
+        normalized_node_id = str(uuid.UUID(node_id))
+        fingerprint = hashlib.sha256(pub.public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).hexdigest()
+        if conn.execute("SELECT 1 FROM fleet_nodes WHERE node_id=?", (normalized_node_id,)).fetchone():
+            raise FleetSecurityError("Node identity already exists.")
+        if conn.execute("SELECT 1 FROM fleet_nodes WHERE public_key_fingerprint=?", (fingerprint,)).fetchone():
+            raise FleetSecurityError("Worker public key is already registered.")
+        conn.execute(
+            """INSERT INTO fleet_nodes(
+                node_id,nickname,hostname,node_type,platform,agent_version,public_key_fingerprint,
+                status,connection_path,capabilities_json,hardware_json,policy_json,trusted,created_at,last_seen_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (normalized_node_id, f"{hostname[:110]}-{normalized_node_id[:8]}", hostname[:255], "worker", platform_name[:128], "",
+             fingerprint, "pending", "", json.dumps(capabilities or []), json.dumps(hardware or {}),
+             json.dumps({"workspace_approval_required": True, "remote_execution": False}), 0, now, now),
+        )
+        conn.execute(
+            "INSERT INTO fleet_node_public_keys(node_id,public_key_pem) VALUES(?,?)",
+            (normalized_node_id, public_key_pem),
+        )
+        conn.execute(
+            "UPDATE fleet_pairing_invitations SET consumed_at=?,enrolled_node_id=? WHERE invitation_id=? AND consumed_at IS NULL",
+            (now, normalized_node_id, invitation_id),
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, normalized_node_id, "enrollment_pending", f"hostname={hostname[:128]} fingerprint={fingerprint}"),
+        )
+    return {"node_id": normalized_node_id, "hostname": hostname[:128], "status": "pending", "trusted": False,
+            "public_key_fingerprint": fingerprint, "execution_allowed": False}
+
+
+def approve_node(db_path: Path, identity_dir: Path, node_id: str, nickname: str | None = None) -> dict[str, Any]:
+    identity = ensure_identity(db_path, identity_dir)
+    with _db(db_path) as conn:
+        node = conn.execute("SELECT * FROM fleet_nodes WHERE node_id=?", (node_id,)).fetchone()
+        if not node or node["node_type"] != "worker":
+            raise FleetSecurityError("Unknown secondary worker.")
+        if node["status"] != "pending" or node["trusted"]:
+            raise FleetSecurityError("Only an untrusted pending node can be approved.")
+        key_row = conn.execute(
+            "SELECT public_key_pem FROM fleet_node_public_keys WHERE node_id=?", (node_id,)
+        ).fetchone()
+        if not key_row:
+            raise FleetSecurityError("Worker public key material is unavailable; certificate issuance refused.")
+        public_key = _load_public_key(str(key_row["public_key_pem"]))
+        fingerprint = hashlib.sha256(public_key.public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).hexdigest()
+        if not secrets.compare_digest(fingerprint, str(node["public_key_fingerprint"])):
+            raise FleetSecurityError("Stored worker public key fingerprint mismatch.")
+        now_dt = _utc_now()
+        expiry_dt = now_dt + timedelta(days=90)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Node {node_id}")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject).issuer_name(x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode()).subject)
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now_dt - timedelta(minutes=5))
+            .not_valid_after(expiry_dt)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"urn:robist:node:{node_id}")]),
+                critical=False,
+            )
+            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .sign(identity["node_ca_key"], algorithm=None)
+        )
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+        serial = format(cert.serial_number, "x")
+        final_nickname = (nickname or "").strip() or str(node["hostname"])
+        final_nickname = final_nickname[:128]
+        conn.execute(
+            "UPDATE fleet_nodes SET nickname=?,status='approved',trusted=1,policy_json=? WHERE node_id=?",
+            (final_nickname, json.dumps({"workspace_approval_required": True, "remote_execution": False}), node_id),
+        )
+        conn.execute(
+            """INSERT INTO fleet_node_credentials(node_id,certificate_pem,serial_number,issued_at,expires_at)
+            VALUES(?,?,?,?,?)""",
+            (node_id, cert_pem, serial, int(time.time()), int(expiry_dt.timestamp())),
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (int(time.time()), node_id, "node_approved", f"certificate_serial={serial}"),
+        )
+    envelope = {"node_id": node_id, "certificate_pem": cert_pem,
+                "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+                "coordinator_certificate_pem": identity["coordinator_certificate_pem"],
+                "issued_at": int(time.time()), "expires_at": int(expiry_dt.timestamp())}
+    signature = identity["identity_key"].sign(_canonical(envelope))
+    return {"node_id": node_id, "status": "approved", "trusted": True, "certificate_pem": cert_pem,
+            "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+            "coordinator_certificate_pem": identity["coordinator_certificate_pem"],
+            "provisioning_signature_b64": base64.b64encode(signature).decode("ascii"),
+            "expires_at": int(expiry_dt.timestamp()), "execution_allowed": False}
+
+
+def get_enrollment_provisioning(
+    db_path: Path,
+    identity_dir: Path,
+    invitation_id: str,
+    token: str,
+    node_id: str,
+) -> dict[str, Any]:
+    identity = ensure_identity(db_path, identity_dir)
+    with _db(db_path) as conn:
+        invite = conn.execute(
+            "SELECT * FROM fleet_pairing_invitations WHERE invitation_id=?", (invitation_id,)
+        ).fetchone()
+        if not invite or invite["revoked_at"] is not None:
+            raise FleetSecurityError("Enrollment invitation is unavailable or revoked.")
+        if not secrets.compare_digest(
+            hashlib.sha256(token.encode()).hexdigest(), str(invite["token_hash"])
+        ):
+            raise FleetSecurityError("Invalid enrollment token.")
+        if invite["enrolled_node_id"] != node_id:
+            raise FleetSecurityError("Invitation is not bound to this worker identity.")
+        node = conn.execute("SELECT status FROM fleet_nodes WHERE node_id=?", (node_id,)).fetchone()
+        if not node:
+            raise FleetSecurityError("Pending worker record was not found.")
+        if node["status"] == "pending":
+            return {"node_id": node_id, "status": "pending", "approved": False}
+        if node["status"] in ("rejected", "revoked"):
+            return {"node_id": node_id, "status": node["status"], "approved": False}
+        if node["status"] != "approved":
+            raise FleetSecurityError("Worker is not in a provisionable state.")
+        credential = conn.execute(
+            "SELECT * FROM fleet_node_credentials WHERE node_id=? AND revoked_at IS NULL", (node_id,)
+        ).fetchone()
+        if not credential or credential["expires_at"] <= int(time.time()):
+            raise FleetSecurityError("No valid worker certificate is available.")
+        envelope = {
+            "protocol": "robist-node-provisioning-v1",
+            "node_id": node_id,
+            "certificate_pem": credential["certificate_pem"],
+            "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+            "coordinator_certificate_pem": identity["coordinator_certificate_pem"],
+            "issued_at": credential["issued_at"],
+            "expires_at": credential["expires_at"],
+            "execution_allowed": False,
+        }
+        signature = identity["identity_key"].sign(_canonical(envelope))
+    return {
+        "node_id": node_id,
+        "status": "approved",
+        "approved": True,
+        "envelope": envelope,
+        "coordinator_signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+
+
+def reject_node(db_path: Path, node_id: str) -> dict[str, Any]:
+    with _db(db_path) as conn:
+        row = conn.execute("SELECT status,node_type FROM fleet_nodes WHERE node_id=?", (node_id,)).fetchone()
+        if not row or row["node_type"] != "worker" or row["status"] != "pending":
+            raise FleetSecurityError("Only a pending secondary worker can be rejected.")
+        now = int(time.time())
+        conn.execute("UPDATE fleet_nodes SET status='rejected',trusted=0 WHERE node_id=?", (node_id,))
+        conn.execute("INSERT INTO fleet_events(ts,node_id,event) VALUES(?,?,?)", (now, node_id, "enrollment_rejected"))
+    return {"node_id": node_id, "status": "rejected", "trusted": False}
+
+
+def revoke_node(db_path: Path, node_id: str) -> dict[str, Any]:
+    with _db(db_path) as conn:
+        row = conn.execute("SELECT node_type FROM fleet_nodes WHERE node_id=?", (node_id,)).fetchone()
+        if not row or row["node_type"] != "worker":
+            raise FleetSecurityError("Unknown secondary worker; the main node cannot be revoked.")
+        now = int(time.time())
+        conn.execute("UPDATE fleet_nodes SET status='revoked',trusted=0,revoked_at=? WHERE node_id=?", (now, node_id))
+        conn.execute("UPDATE fleet_node_credentials SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL", (now, node_id))
+        conn.execute("INSERT INTO fleet_events(ts,node_id,event) VALUES(?,?,?)", (now, node_id, "node_revoked"))
+    return {"node_id": node_id, "status": "revoked", "trusted": False, "execution_allowed": False}
+
+
+def list_invitations(db_path: Path) -> list[dict[str, Any]]:
+    ensure_security_schema(db_path)
+    with _db(db_path) as conn:
+        rows = conn.execute(
+            """SELECT invitation_id,coordinator_id,created_at,expires_at,consumed_at,revoked_at
+            FROM fleet_pairing_invitations ORDER BY created_at DESC"""
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def revoke_invitation(db_path: Path, invitation_id: str) -> dict[str, Any]:
+    with _db(db_path) as conn:
+        invite = conn.execute(
+            "SELECT coordinator_id FROM fleet_pairing_invitations WHERE invitation_id=?", (invitation_id,)
+        ).fetchone()
+        cur = conn.execute(
+            "UPDATE fleet_pairing_invitations SET revoked_at=? WHERE invitation_id=? AND consumed_at IS NULL AND revoked_at IS NULL",
+            (int(time.time()), invitation_id),
+        )
+        if cur.rowcount != 1:
+            raise FleetSecurityError("Invitation is missing, consumed or already revoked.")
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (int(time.time()), str(invite["coordinator_id"]) if invite else "", "enrollment_invitation_revoked", f"invitation_id={invitation_id}"),
+        )
+    return {"invitation_id": invitation_id, "status": "revoked"}\n

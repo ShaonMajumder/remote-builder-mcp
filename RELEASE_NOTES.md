@@ -3,7 +3,9 @@
 ## Unreleased
 
 ### Documentation
-- Added `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, a documentation-only proposal for a secure multi-node fleet with a main-node control plane, LAN discovery, explicit pairing, outbound agent connections, Cloudflare relay fallback, tray dashboard integration, and MCP routing.
+- Added and updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` with the main-PC-controlled fleet architecture, implementation status, security boundaries and phased roadmap.
+- Implemented Phase 1 main-node registry and Phase 2 enrollment foundation: DPAPI-protected coordinator/Node CA identities, signed single-use invitations, worker proof-of-possession, pending approval, worker certificate issuance, main-dashboard enrollment controls, enrollment HTTP endpoints and an enrollment-only Windows bootstrap client.
+- Added focused fleet security tests, `node_agent/README.md`, and explicit cryptography dependency. Persistent mTLS transport, signed installer, Windows service, relay and remote execution remain pending.
 
 ### Improvements & Fixes
 - Expanded Windows open_app resolution beyond PATH: supports direct paths, executable aliases, registered URI protocols, Start Apps / Microsoft Store AppX AUMIDs, and Start Menu shortcuts. Returns structured launch metadata and records the selected method in the audit trail.

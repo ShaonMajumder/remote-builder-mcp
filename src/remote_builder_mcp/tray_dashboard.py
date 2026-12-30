@@ -9,15 +9,16 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageDraw
 import pystray
 
 try:
-    from remote_builder_mcp import fleet
+    from remote_builder_mcp import fleet, fleet_security
 except ImportError:  # direct script execution from the package directory
     import fleet  # type: ignore[no-redef]
+    import fleet_security  # type: ignore[no-redef]
 
 
 def _load_dotenv(env_path: Path) -> None:
@@ -178,6 +179,9 @@ class GuardDashboardApp:
         node_actions = ttk.Frame(tab_nodes)
         node_actions.pack(fill="x")
         ttk.Button(node_actions, text="Refresh Nodes", command=self.refresh_nodes).pack(side="left", padx=4)
+        ttk.Button(node_actions, text="Add Computer", command=self.create_node_invitation).pack(side="left", padx=4)
+        ttk.Button(node_actions, text="Approve Selected", command=self.approve_selected_node).pack(side="left", padx=4)
+        ttk.Button(node_actions, text="Reject / Revoke", command=self.reject_or_revoke_selected_node).pack(side="left", padx=4)
         ttk.Button(node_actions, text="Health Check Selected", command=self.check_selected_node).pack(side="left", padx=4)
         self.nodes_tree.bind("<<TreeviewSelect>>", self._show_selected_node)
 
@@ -334,6 +338,102 @@ class GuardDashboardApp:
             f"Node: {result['nickname']} ({result['hostname']}) | "
             f"Checks: {json.dumps(result['checks'])} | {result['note']}"
         )
+
+    def create_node_invitation(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            title="Save Robist Node enrollment invitation",
+            initialdir=str(BASE_DIR / "workspaces"),
+            initialfile="robist-node-invitation.json",
+            defaultextension=".json",
+            filetypes=[("Robist enrollment invitation", "*.json")],
+        )
+        if not destination:
+            return
+        try:
+            coordinator_url = (
+                os.environ.get("BUILDER_FLEET_COORDINATOR_URL")
+                or "https://builder-mcp.robist.com"
+            ).strip().rstrip("/")
+            invitation = fleet_security.create_invitation(
+                DB_PATH,
+                BASE_DIR / "logs" / "fleet_identity",
+                ttl_seconds=600,
+                coordinator_url=coordinator_url,
+            )
+            Path(destination).write_text(
+                json.dumps(invitation, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            messagebox.showinfo(
+                "Enrollment invitation created",
+                "The one-time invitation was saved. Transfer it securely to the secondary PC.\n\n"
+                f"Invitation: {invitation['invitation_id']}\n"
+                f"Coordinator fingerprint (SHA-256): {invitation['coordinator_fingerprint_sha256']}\n"
+                f"Expires: {_fmt_ts(invitation['expires_at'])}\n\n"
+                "This invitation only permits an enrollment request. It does not approve the PC "
+                "or grant execution access. Verify the coordinator fingerprint on the new PC.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Enrollment invitation failed", str(exc))
+
+    def approve_selected_node(self) -> None:
+        node = self._selected_node()
+        if not node:
+            messagebox.showinfo("Nodes", "Select a pending computer first.")
+            return
+        if node["node_type"] != "worker" or node["status"] != "pending":
+            messagebox.showwarning("Nodes", "Only a pending secondary computer can be approved.")
+            return
+        nickname = simpledialog.askstring(
+            "Approve computer",
+            "Node nickname:",
+            initialvalue=node["hostname"],
+            parent=self.root,
+        )
+        if nickname is None:
+            return
+        try:
+            result = fleet_security.approve_node(
+                DB_PATH, BASE_DIR / "logs" / "fleet_identity", node["node_id"], nickname
+            )
+            self.node_detail_var.set(
+                f"Approved: {result['node_id']} | Certificate issued | "
+                "Waiting for authenticated agent connection. Remote execution remains disabled."
+            )
+            self.refresh_nodes()
+            messagebox.showinfo(
+                "Computer approved",
+                "The coordinator issued a worker certificate. The node is approved but is not Online "
+                "until the authenticated mTLS transport is established.",
+            )
+        except Exception as exc:
+            messagebox.showerror("Approval failed", str(exc))
+
+    def reject_or_revoke_selected_node(self) -> None:
+        node = self._selected_node()
+        if not node:
+            messagebox.showinfo("Nodes", "Select a secondary computer first.")
+            return
+        if node["node_type"] != "worker":
+            messagebox.showwarning("Nodes", "The main coordinator cannot be revoked here.")
+            return
+        if not messagebox.askyesno(
+            "Confirm node access change",
+            f"Reject or revoke {node['nickname']} ({node['hostname']})?",
+            parent=self.root,
+        ):
+            return
+        try:
+            if node["status"] == "pending":
+                result = fleet_security.reject_node(DB_PATH, node["node_id"])
+            else:
+                result = fleet_security.revoke_node(DB_PATH, node["node_id"])
+            self.node_detail_var.set(
+                f"Node {result['node_id']} is {result['status']}. Remote execution is disabled."
+            )
+            self.refresh_nodes()
+        except Exception as exc:
+            messagebox.showerror("Node access change failed", str(exc))
 
     def browse_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(WS_ROOT))
