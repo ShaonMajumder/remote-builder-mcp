@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+### Documentation
+- Added `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, a documentation-only proposal for a secure multi-node fleet with a main-node control plane, LAN discovery, explicit pairing, outbound agent connections, Cloudflare relay fallback, tray dashboard integration, and MCP routing.
+
 ### Improvements & Fixes
+- Expanded Windows open_app resolution beyond PATH: supports direct paths, executable aliases, registered URI protocols, Start Apps / Microsoft Store AppX AUMIDs, and Start Menu shortcuts. Returns structured launch metadata and records the selected method in the audit trail.
 - `scripts/run-tunnel.bat` now detects `cloudflared.exe` in project-local and common Windows locations or on `PATH`, automatically installs Cloudflare Tunnel with winget when missing, and verifies the executable is available before starting the token-authenticated tunnel.
 
 ## v1.4.0 (First Release)

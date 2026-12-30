@@ -1,9 +1,9 @@
-fileignoreconfig:
-- filename: src/remote_builder_mcp/__init__.py
-  checksum: a896209f39ef0ced5c71c4ca3087b32e7a7f8805738b316ced3841dd01d9ced1
 version: "1.0"
-
 fileignoreconfig:
-- filename: scripts/drain_supervisor.py
-  checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
-  ignore_detectors: [entropy]
+  - filename: src/remote_builder_mcp/__init__.py
+    checksum: a896209f39ef0ced5c71c4ca3087b32e7a7f8805738b316ced3841dd01d9ced1
+  - filename: scripts/drain_supervisor.py
+    checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
+    ignore_detectors: [entropy]
+  - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
+    checksum: 1e8e869da82b4276eac31fbea5a1b91526162f3e979fd58f9a761ed3440afb7a

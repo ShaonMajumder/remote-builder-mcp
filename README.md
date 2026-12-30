@@ -1,5 +1,10 @@
 # Robist Remote Builder MCP
 
+## Architecture proposals
+
+- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- proposed hub-and-spoke design for LAN discovery, secure node pairing, Cloudflare relay fallback, fleet visibility in the tray dashboard, MCP routing, and operator procedures. Documentation only; implementation is not yet started.
+
+
 
 
 A **remote Model Context Protocol (MCP)** server in Python (`FastMCP` / `Starlette` / `Uvicorn`) exposed over HTTPS via **Cloudflare Tunnel**, built around a session-scoped **approved-workspace** security model. File discovery, reads, writes, diffs, renames, deletions, virtual environments, PowerShell/shell commands, and `pytest` runs are gated by persisted workspace approvals, transport security, and append-only audit logging.
@@ -182,6 +187,8 @@ A **schema fingerprint** is a short, deterministic hash (a 16-character SHA-256 
 
 * **Subprocess Guardrails:** `run_command` executes PowerShell (`powershell.exe -NoProfile -NonInteractive -EncodedCommand` with UTF-16LE Base64) on Windows or `/bin/sh` on POSIX inside the approved directory after `_check_command()` regex denylist checks (`DENY_PATTERNS`: `rm -rf /`, `format`, `diskpart`, `shutdown`, and `Invoke-WebRequest ... iex`), bounded by `COMMAND_TIMEOUT_SEC` (default `180s`) and `_cap_output()` byte truncation (`MAX_OUTPUT_BYTES`, default `65536`). Because it can launch any workstation binary or script via PowerShell/sh inside write-approved workspaces, **it can open any tool in your workstation** (for example, launching `Antigravity IDE.exe` directly on a target file).
 
+* **Windows Application Resolution (open_app):** Windows launches use an ordered resolver: explicit file path, PATH / application execution alias, registered URI protocol (scheme:...), Windows Start Apps (Get-StartApps, including Microsoft Store / AppX AUMIDs), and exact-name .lnk shortcuts in the user or common Start Menu. Store apps launch through explorer.exe shell:AppsFolder\<AUMID>; URI targets are handed to the Windows shell. The resolver returns launch_method, resolved_executable, app_id, and structured errors. PowerShell receives a Base64-encoded JSON payload rather than interpolated user arguments. Existing write approval, write-lock, denylist, and audit protections remain in force. A successful result means Windows accepted the launch request; it does not guarantee the GUI finished initializing.
+
 * **Virtualenv & Test Runner:** `create_venv` provisions `.venv`; `run_pytest` prefers `.venv`'s `pytest` binary when present.
 
 * **Write Kill-Switch & Audit Logging:** `run_command` and write/mutation tools respect the SQLite `write_lock` setting (`_is_write_locked()`), and every approval decision, stale-session recovery rejection (`session_expired` / `reauth_required`), and gated tool call records an audit entry in SQLite (`audit_events`) and appends a JSON record (`ts`, `tool`, `decision`, `target_path`, `approval_id`, `session_id`, `detail`) to `logs/audit.jsonl`.
@@ -278,7 +285,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | `create_venv` | Write-approved folder | Provision `.venv` via `sys.executable -m venv` |
 
-| `open_app` | Write-approved + denylist | Launch a workstation app or file by explicit path/command |
+| `open_app` | Write-approved + denylist | Resolve and launch apps through paths, PATH/aliases, URI protocols, Start Menu shortcuts, or AppX/AUMID; returns launch metadata and diagnostics |
 
 | `run_command` | Write-approved + denylist | Execute PowerShell (`-EncodedCommand`) or `/bin/sh` with timeout and output cap |
 
@@ -299,6 +306,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 * **SQLite-Backed OAuth & Session Recovery Registry:** `oauth_tokens` persists SHA-256 hashed access and refresh tokens across restarts in `builder_guard.db`, while `mcp_session_registry` records `session_id`, `client_name`, `schema_hash`, and `status` (`active` / `stale_restart`). Because live transport streams still die on process restarts, `MCPSessionRecoveryMiddleware` returns HTTP `409` (`X-MCP-Session-Recovery: user_permission_required`, JSON-RPC code `-32001`, `session_expired_restart`) on stale `POST /mcp` sessions so the user/agent can explicitly gate re-initialization.
 
 * **IDE Disambiguation:** Always use **Antigravity IDE** (`antigravity-ide.cmd`, not the `antigravity` CLI/alias) when opening workspaces or referencing the editor in demos and docs.
+* **Application Launcher Diagnostics:** Prefer a registered app name (for example whatsapp) or a URI target (whatsapp://) before hard-coding installation paths. Get-StartApps can show the registered name and AUMID. For Store apps, open_app returns launch_method=appx and app_id; success means Windows accepted activation, not that the app completed startup.
 
 * **Start Commands:**
 
@@ -342,7 +350,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 * **Live OAuth + Streamable HTTP Connector Recovery (v1.6.1):** Connect the remote builder MCP endpoint in Gemini, diagnose the 2026-12-29 `409 Conflict` handshake race via `start-mcp-20261229-025003.log`, `audit.jsonl`, and `builder_guard.db`, and verify `SERVER_STARTED_AT` + `SESSION_RESTART_GRACE_SEC = 15`.
 
-* **`open_app` Workstation Launcher:** Open any tool or file on the workstation by explicit path (such as launching `Antigravity IDE.exe` on `features.md` without colliding with an `antigravity` alias).
+* **open_app Windows Application Resolver:** Launch desktop and Store apps by friendly name, executable path, PATH / execution alias, Start Menu shortcut, or registered URI protocol. Demonstrate whatsapp resolving its Start Apps AUMID through shell:AppsFolder; compare direct-path and whatsapp:// launches, then inspect launch_method, app_id, structured failures, and audit entries.
 
 * **`create_directory` (`mkdir`):** Create project or workspace folders with optional parent creation inside write-approved scopes.
 
@@ -400,7 +408,7 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ## Releases
 
-- **v1.4.0** (`8ef5bb4` — includes `2c74e2b`, `27f5817`, `8ef5bb4`): Workspace approvals, `.gitignore`-aware `make_tree`, file/diff tools, and token rotation. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
-- **v2.0.0** (`HEAD` — commits after `8ef5bb4`): SQLite OAuth/session persistence, `MCPSessionRecoveryMiddleware`, audit logging, `schema_hash` hot-swap endpoints, `session_info`, `BUILDER_MCP_DIR` pinning, and `scripts/drain_supervisor.py`. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
+- **v1.4.0** (`8ef5bb4` -- includes `2c74e2b`, `27f5817`, `8ef5bb4`): Workspace approvals, `.gitignore`-aware `make_tree`, file/diff tools, and token rotation. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
+- **v2.0.0** (`HEAD` -- commits after `8ef5bb4`): SQLite OAuth/session persistence, `MCPSessionRecoveryMiddleware`, audit logging, `schema_hash` hot-swap endpoints, `session_info`, `BUILDER_MCP_DIR` pinning, and `scripts/drain_supervisor.py`. See [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 

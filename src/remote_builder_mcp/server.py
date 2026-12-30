@@ -1768,35 +1768,99 @@ def capture_all_windows_screenshots(output_prefix: str = "screenshots/windows", 
     return {"status": "captured", "workspace_root": str(approved_root), "output_dir": str(base_out.parent), "timestamped_folder": bool(timestamped_folder), "result": result}
 
 
+
+def _launch_windows_app(target: str, resolved_exe: str | None, args: list[str], cwd: Path) -> dict[str, Any]:
+    """Launch Windows applications through paths, URI protocols, Start Apps, or shortcuts."""
+    payload=base64.b64encode(json.dumps({"target":target,"resolved_exe":resolved_exe,"args":args}).encode("utf-8")).decode("ascii")
+    ps=r"""
+$ErrorActionPreference='Stop'
+$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__DATA__')) | ConvertFrom-Json
+$t=[string]$p.target
+$e=[string]$p.resolved_exe
+$a=@($p.args)
+try {
+ if($e){
+  if($a.Count){Start-Process -FilePath $e -ArgumentList $a}else{Start-Process -FilePath $e}
+  $r=[ordered]@{launched=$true;launch_method='path';resolved_executable=$e;app_id=$null}
+ }elseif(($t -match '^[A-Za-z][A-Za-z0-9+.-]*:' -and $t -notmatch '^[A-Za-z]:[\\/]')){
+  Start-Process -FilePath $t
+  $r=[ordered]@{launched=$true;launch_method='uri_protocol';resolved_executable=$null;app_id=$null}
+ }elseif(Test-Path -LiteralPath $t){
+  if($a.Count){Start-Process -FilePath $t -ArgumentList $a}else{Start-Process -FilePath $t}
+  $r=[ordered]@{launched=$true;launch_method='path';resolved_executable=(Resolve-Path -LiteralPath $t).Path;app_id=$null}
+ }else{
+  $cmd=Get-Command -Name $t -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if($cmd){
+   if($a.Count){Start-Process -FilePath $cmd.Source -ArgumentList $a}else{Start-Process -FilePath $cmd.Source}
+   $r=[ordered]@{launched=$true;launch_method='command';resolved_executable=$cmd.Source;app_id=$null}
+  }else{
+   $app=Get-StartApps | Where-Object {$_.Name -ieq $t -or $_.AppID -ieq $t} | Select-Object -First 1
+   if($app){
+    Start-Process -FilePath 'explorer.exe' -ArgumentList @('shell:AppsFolder\' + $app.AppID)
+    $r=[ordered]@{launched=$true;launch_method='appx';resolved_executable=$null;app_id=$app.AppID}
+   }else{
+    $roots=@((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),(Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs')) | Where-Object {Test-Path -LiteralPath $_}
+    $lnk=Get-ChildItem -Path $roots -Filter ($t+'.lnk') -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if($lnk){
+     Start-Process -FilePath $lnk.FullName
+     $r=[ordered]@{launched=$true;launch_method='start_menu_shortcut';resolved_executable=$lnk.FullName;app_id=$null}
+    }else{throw "Application '$t' was not found in PATH, Start Apps, or Start Menu shortcuts."}
+   }
+  }
+ }
+ $r | ConvertTo-Json -Compress
+ exit 0
+}catch{
+ [ordered]@{launched=$false;launch_method=$null;resolved_executable=$null;app_id=$null;error=$_.Exception.Message} | ConvertTo-Json -Compress
+ exit 2
+}
+""".replace("__DATA__",payload)
+    encoded=base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    proc=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-EncodedCommand",encoded],cwd=str(cwd),capture_output=True,text=True,timeout=COMMAND_TIMEOUT_SEC)
+    result:dict[str,Any]={}
+    for line in reversed(proc.stdout.splitlines()):
+        try:
+            item=json.loads(line)
+            if isinstance(item,dict) and "launched" in item:
+                result=item
+                break
+        except json.JSONDecodeError:
+            pass
+    if not result:
+        result={"launched":False,"launch_method":None,"resolved_executable":resolved_exe,"app_id":None,"error":"Windows launcher returned no structured result."}
+    result["returncode"]=proc.returncode
+    result["stdout"]=_cap_output(proc.stdout)
+    result["stderr"]=_cap_output(proc.stderr)
+    return result
+
+
 @mcp.tool()
 def open_app(app_target: str, args: list[str] | None = None, project_rel_dir: str = ".", approval_id: str = "", session_id: str = "") -> dict[str, Any]:
-    target_str = (app_target or "").strip()
-    if not target_str:
+    target=(app_target or "").strip()
+    if not target:
         raise ValueError("app_target cannot be empty")
-    arg_list = [str(a) for a in (args or [])]
-    _check_command(" ".join([target_str] + arg_list))
-    proj_dir, approved_root = _require_approved_workspace("open_app", project_rel_dir, approval_id, session_id, require_write=True)
-    proj_dir.mkdir(parents=True, exist_ok=True)
-    resolved_exe: str | None = None
-    candidate_path = Path(target_str)
-    if candidate_path.is_absolute() or ("\\" in target_str) or ("/" in target_str):
-        resolved_candidate = candidate_path.resolve()
-        if not resolved_candidate.exists():
+    arg_list=[str(a) for a in (args or [])]
+    _check_command(" ".join([target]+arg_list))
+    proj_dir,approved_root=_require_approved_workspace("open_app",project_rel_dir,approval_id,session_id,require_write=True)
+    proj_dir.mkdir(parents=True,exist_ok=True)
+    is_uri=bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:",target)) and not bool(re.match(r"^[A-Za-z]:[\\/]",target))
+    resolved:str|None=None
+    candidate=Path(target)
+    if not is_uri and (candidate.is_absolute() or "\\" in target or "/" in target):
+        candidate=candidate.resolve()
+        if not candidate.exists():
             raise FileNotFoundError(f"Application target not found: {app_target}")
-        resolved_exe = str(resolved_candidate)
+        resolved=str(candidate)
     else:
-        resolved_exe = shutil.which(target_str)
+        resolved=shutil.which(target)
     if sys.platform.startswith("win"):
-        ps_target = (resolved_exe or target_str).replace("'", "''")
-        ps_args = ", ".join("'" + a.replace("'", "''") + "'" for a in arg_list)
-        ps_cmd = f"Start-Process -FilePath '{ps_target}' -ArgumentList @({ps_args})" if ps_args else f"Start-Process -FilePath '{ps_target}'"
-        encoded = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
-        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
-    else:
-        argv = [resolved_exe or target_str] + arg_list
-    proc = subprocess.run(argv, cwd=str(proj_dir), capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SEC)
-    _audit_log("open_app", "launched" if proc.returncode == 0 else "failed", resolved_exe or target_str, approval_id, session_id, detail=f"args={arg_list} rc={proc.returncode}")
-    return {"returncode": proc.returncode, "launched": proc.returncode == 0, "app_target": target_str, "resolved_executable": resolved_exe, "args": arg_list, "workspace_root": str(approved_root), "stdout": _cap_output(proc.stdout), "stderr": _cap_output(proc.stderr)}
+        result=_launch_windows_app(target,resolved,arg_list,proj_dir)
+        method=result.get("launch_method")
+        _audit_log("open_app","launched" if result.get("launched") else "failed",result.get("resolved_executable") or result.get("app_id") or target,approval_id,session_id,detail=f"method={method} args={arg_list} rc={result.get('returncode')}")
+        return {"returncode":result.get("returncode",1),"launched":bool(result.get("launched")),"app_target":target,"resolved_executable":result.get("resolved_executable"),"app_id":result.get("app_id"),"launch_method":method,"args":arg_list,"workspace_root":str(approved_root),"error":result.get("error"),"stdout":result.get("stdout",""),"stderr":result.get("stderr","")}
+    proc=subprocess.run([resolved or target]+arg_list,cwd=str(proj_dir),capture_output=True,text=True,timeout=COMMAND_TIMEOUT_SEC)
+    _audit_log("open_app","launched" if proc.returncode==0 else "failed",resolved or target,approval_id,session_id,detail=f"args={arg_list} rc={proc.returncode}")
+    return {"returncode":proc.returncode,"launched":proc.returncode==0,"app_target":target,"resolved_executable":resolved,"app_id":None,"launch_method":"path" if resolved else "command","args":arg_list,"workspace_root":str(approved_root),"stdout":_cap_output(proc.stdout),"stderr":_cap_output(proc.stderr)}
 
 
 @mcp.tool()

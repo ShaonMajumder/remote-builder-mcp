@@ -16,3 +16,35 @@ When cloudflared.exe is unavailable on Windows, automatically install it with wi
 - Reviewed the launcher and documentation changes.
 - Talisman availability and Git hook configuration are checked during the commit workflow.
 - A live winget installation / tunnel connection is not run as part of this code change because it would modify the workstation and start a persistent tunnel.
+
+
+## 2026-12-31 -- Multi-node fleet architecture documentation
+
+### Request
+Document a future multi-computer node fleet for Remote Builder MCP before implementation. The main node is DESKTOP-G0A9G70 (main-node) with Cloudflare Tunnel; additional machines are DESKTOP-B17NF50 (gpu-node) and DESKTOP-RU4STFC (work-laptop). Include LAN auto-discovery, stable node identities and nicknames, security, self-recovery, tray dashboard integration, node installer/download flow, MCP connection, and operator instructions.
+
+### Changes
+- Added docs/MULTI_NODE_FLEET_ARCHITECTURE.md with the proposed hub-and-spoke control plane, outbound-only agent connections, LAN-first / Cloudflare-relay fallback, device identity and explicit pairing, mTLS, per-node least-privilege policy, state machine and recovery behavior, Nodes dashboard tab, signed installer/update flow, MCP tool proposal, SQLite data model, failure handling, phased implementation plan, acceptance criteria, and operator guide.
+- Added a link to the architecture proposal in README.md and an Unreleased documentation entry in RELEASE_NOTES.md.
+
+### Scope and verification
+- Documentation only. No node agent, discovery service, pairing endpoint, database migration, MCP tool, dashboard tab, installer, or download page was implemented.
+- Verified the architecture document exists under docs/ and checked repository status.
+- No commit or push was performed; the repository README reserves release pushes for explicit requests.
+
+## 2026-12-31 -- Windows-aware open_app application resolution
+
+### Request
+Improve open_app after the whatsapp friendly-name launch failed. Support Windows application discovery and activation, update README and demo notes, verify, commit, and push while handling Talisman.
+
+### Changes
+- Replaced Windows PATH-only fallback with ordered resolution for explicit paths, PATH / execution aliases, registered URI protocols, Start Apps (including Microsoft Store / AppX AUMIDs), and exact-name user/common Start Menu shortcuts.
+- Added structured launch metadata: launch_method, resolved_executable, app_id, and clear resolution/launch errors.
+- Passes target and arguments to PowerShell as Base64-encoded JSON rather than interpolating user-provided values into PowerShell source.
+- Preserved write-approved workspace gating, write-lock behavior, denylist checks, and audit logging; audit details now include the selected launch method.
+- Documented supported resolution methods, examples, limitations, diagnostics, and the WhatsApp demo in README.md and RELEASE_NOTES.md.
+
+### Verification
+- Confirmed this workstation registers WhatsApp in Get-StartApps as WhatsApp with AUMID 5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App.
+- Python syntax validation and all 3 focused launcher tests passed. The new Windows resolver also launched WhatsApp through AppX with the expected AUMID and return code 0. Talisman pre-commit scan and staged whitespace checks passed.
+- Talisman is installed at C:\Users\HP\.talisman\bin\talisman_windows_amd64.exe (v1.37.0) and the repository pre-commit hook invokes it.
