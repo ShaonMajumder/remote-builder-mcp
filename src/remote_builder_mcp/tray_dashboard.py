@@ -14,6 +14,11 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageDraw
 import pystray
 
+try:
+    from remote_builder_mcp import fleet
+except ImportError:  # direct script execution from the package directory
+    import fleet  # type: ignore[no-redef]
+
 
 def _load_dotenv(env_path: Path) -> None:
     if not env_path.exists():
@@ -126,6 +131,7 @@ class GuardDashboardApp:
         }
         self._current_icon_state = "amber"
         self._write_lock = False
+        fleet.ensure_local_node(DB_PATH, BASE_DIR)
 
         self._build_ui()
         self.hide_window()
@@ -148,6 +154,32 @@ class GuardDashboardApp:
 
         notebook = ttk.Notebook(self.root)
         notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # Fleet overview: the main PC is the first and only active node until
+        # authenticated secondary-agent enrollment is implemented.
+        tab_nodes = ttk.Frame(notebook, padding=8)
+        notebook.add(tab_nodes, text="Nodes")
+        ttk.Label(
+            tab_nodes,
+            text="Main PC is the coordinator and local worker. Secondary nodes appear here after secure pairing is implemented.",
+            wraplength=900,
+        ).pack(fill="x", pady=(0, 8))
+        node_cols = ("nickname", "hostname", "role", "status", "connection", "platform", "last_seen")
+        self.nodes_tree = ttk.Treeview(tab_nodes, columns=node_cols, show="headings", height=12)
+        for col, width in [
+            ("nickname", 140), ("hostname", 170), ("role", 90), ("status", 90),
+            ("connection", 100), ("platform", 190), ("last_seen", 150),
+        ]:
+            self.nodes_tree.heading(col, text=col.replace("_", " ").title())
+            self.nodes_tree.column(col, width=width, anchor="w")
+        self.nodes_tree.pack(fill="both", expand=True)
+        self.node_detail_var = tk.StringVar(value="Select a node to inspect its identity and capabilities.")
+        ttk.Label(tab_nodes, textvariable=self.node_detail_var, wraplength=900, justify="left").pack(fill="x", pady=8)
+        node_actions = ttk.Frame(tab_nodes)
+        node_actions.pack(fill="x")
+        ttk.Button(node_actions, text="Refresh Nodes", command=self.refresh_nodes).pack(side="left", padx=4)
+        ttk.Button(node_actions, text="Health Check Selected", command=self.check_selected_node).pack(side="left", padx=4)
+        self.nodes_tree.bind("<<TreeviewSelect>>", self._show_selected_node)
 
         # Tab 1: Approvals
         tab_apr = ttk.Frame(notebook, padding=8)
@@ -237,6 +269,71 @@ class GuardDashboardApp:
         ws_btn.pack(fill="x")
         ttk.Button(ws_btn, text="Approve Selected (Read-Only)", command=lambda: self.approve_ws_row(False)).pack(side="left", padx=4)
         ttk.Button(ws_btn, text="Approve Selected (Read/Write)", command=lambda: self.approve_ws_row(True)).pack(side="left", padx=4)
+
+    def refresh_nodes(self) -> None:
+        try:
+            fleet.ensure_local_node(DB_PATH, BASE_DIR)
+            nodes = fleet.list_nodes(DB_PATH)
+        except Exception as exc:
+            self.node_detail_var.set(f"Fleet registry error: {exc}")
+            return
+        self.nodes_tree.delete(*self.nodes_tree.get_children())
+        for node in nodes:
+            self.nodes_tree.insert(
+                "",
+                "end",
+                iid=node["node_id"],
+                values=(
+                    node["nickname"],
+                    node["hostname"],
+                    node["node_type"],
+                    node["status"].upper(),
+                    node["connection_path"] or "-",
+                    node["platform"],
+                    _fmt_ts(node["last_seen_at"]),
+                ),
+            )
+
+    def _selected_node(self) -> dict | None:
+        selected = self.nodes_tree.selection()
+        if not selected:
+            return None
+        try:
+            return fleet.get_node(DB_PATH, selected[0])
+        except Exception as exc:
+            self.node_detail_var.set(f"Unable to load node: {exc}")
+            return None
+
+    def _show_selected_node(self, _event=None) -> None:
+        node = self._selected_node()
+        if not node:
+            return
+        hardware = node.get("hardware") or {}
+        gpu_names = ", ".join(gpu.get("name", "GPU") for gpu in hardware.get("gpu", [])) or "Not detected"
+        self.node_detail_var.set(
+            f"Node ID: {node['node_id']} | Trusted: {node['trusted']} | "
+            f"CPU threads: {hardware.get('cpu_count', 'unknown')} | "
+            f"Memory: {hardware.get('memory_total_bytes') or 'unknown'} bytes | GPU: {gpu_names} | "
+            f"Capabilities: {', '.join(node.get('capabilities') or [])}"
+        )
+
+    def check_selected_node(self) -> None:
+        node = self._selected_node()
+        if not node:
+            messagebox.showinfo("Nodes", "Select a node first.")
+            return
+        if node["node_type"] != "main":
+            messagebox.showwarning(
+                "Remote health check unavailable",
+                "Remote health checks require the authenticated secondary-node agent, which is not implemented yet.",
+            )
+            return
+        result = fleet.local_health_check(DB_PATH, WS_ROOT)
+        self.node_detail_var.set(
+            f"Health: {'HEALTHY' if result['ok'] else 'DEGRADED'} | "
+            f"Node: {result['nickname']} ({result['hostname']}) | "
+            f"Checks: {json.dumps(result['checks'])} | {result['note']}"
+        )
 
     def browse_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(WS_ROOT))
@@ -394,6 +491,7 @@ class GuardDashboardApp:
                     except OSError:
                         cnt = -1
                     self.ws_tree.insert("", "end", values=(child.name, str(child.resolve()), cnt))
+        self.refresh_nodes()
 
     def grant_approval(self) -> None:
         raw_path = self.path_var.get().strip()

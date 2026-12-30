@@ -255,6 +255,12 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | `session_info` | Read-only (no approval) | Lightweight liveness check returning `schema_hash`, `tool_count`, `write_lock`, and `db_path` |
 
+| `list_nodes` | Read-only | List registered nodes; the main PC is registered as the local coordinator/worker |
+
+| `get_node_info` | Read-only | Inspect node identity, hardware inventory, capabilities, and policy metadata |
+
+| `node_health_check` | Read-only | Run a bounded health check on the main PC; remote transport is explicitly reported unavailable |
+
 | `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
 
 | `list_workspace_approvals` | Read-only | Inspect recorded approvals and expiration status |

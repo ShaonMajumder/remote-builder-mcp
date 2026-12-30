@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
+from . import fleet
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1418,6 +1419,35 @@ def _apply_unified_diff_to_lines(original_lines: list[str], diff_text: str) -> l
 
     result.extend(original_lines[cursor:])
     return result
+
+
+@mcp.tool()
+def list_nodes() -> list[dict[str, Any]]:
+    """List registered fleet nodes. The main PC is always represented as a local worker."""
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    return fleet.list_nodes(DB_PATH)
+
+
+@mcp.tool()
+def get_node_info(node_id: str) -> dict[str, Any]:
+    """Return identity, capabilities, hardware and policy metadata for one node."""
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    return fleet.get_node(DB_PATH, node_id)
+
+
+@mcp.tool()
+def node_health_check(node_id: str) -> dict[str, Any]:
+    """Run a bounded health check on the main PC; remote checks require a paired agent."""
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    node = fleet.get_node(DB_PATH, node_id)
+    if node["node_type"] != "main":
+        return {
+            "ok": False,
+            "node_id": node_id,
+            "status": node["status"],
+            "error": "Remote worker health checks are unavailable until authenticated agent transport is implemented.",
+        }
+    return fleet.local_health_check(DB_PATH, WORKSPACE_ROOT)
 
 
 @mcp.tool()
