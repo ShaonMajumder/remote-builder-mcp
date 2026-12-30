@@ -1,5 +1,10 @@
 # Release Notes
 
+## Unreleased
+
+### Improvements & Fixes
+- `scripts/run-tunnel.bat` now detects `cloudflared.exe` in project-local and common Windows locations or on `PATH`, automatically installs Cloudflare Tunnel with winget when missing, and verifies the executable is available before starting the token-authenticated tunnel.
+
 ## v1.4.0 (First Release)
 Anchor commit: `8ef5bb4` (includes `2c74e2b`, `27f5817`, and `8ef5bb4`).
 

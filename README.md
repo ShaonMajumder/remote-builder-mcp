@@ -308,9 +308,11 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
   start-mcp.bat stdio    rem Local stdio transport
 
-  run-tunnel.bat         rem Cloudflare Tunnel
+  run-tunnel.bat         rem Cloudflare Tunnel (auto-installs cloudflared with winget if missing)
 
   ```
+
+* **Cloudflare Tunnel dependency:** `scripts\run-tunnel.bat` first checks the project `bin\` directory, common Windows install locations, and `PATH`. If `cloudflared.exe` is missing, it installs `Cloudflare.cloudflared` using `winget install --id Cloudflare.cloudflared --exact --accept-source-agreements --accept-package-agreements`, then resolves the executable again. Windows **App Installer / winget** is required only for this first-time automatic installation; otherwise install cloudflared manually or add it to `PATH`. The tunnel token remains read from the local, gitignored `.env` file.
 
 
 
