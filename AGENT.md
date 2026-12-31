@@ -144,7 +144,7 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 - Added `node_agent/apply_update.ps1` and installer/build integration. The helper stages on the install volume, backs up the current executable/version, restarts the service, waits for a fresh authenticated-heartbeat marker and restores the previous version on failed health confirmation.
 - Workers report failed release IDs through signed heartbeats; the coordinator suppresses repeat offers to that worker so it can resume normal job dispatch.
 - Fixed a cancellation poll race in `appcontainer_runtime.py`: a stop event already set before a process poll now wins over a same-interval process exit.
-- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, `node_agent/README.md`, and added `docs/PHASE_5_SIGNED_DRAIN_UPDATES_2026-12-31.md` as the increment-specific report. A follow-up documentation review aligned the Phase 5 verification section with the final 81-test result and explicitly recorded revoked-identity re-pair and local uninstall cleanup behavior and limitations.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, `node_agent/README.md`, and added `docs/PHASE_5_SIGNED_DRAIN_UPDATES_2026-12-31.md` as the increment-specific report. A follow-up documentation review aligned the Phase 5 verification section with the final 81-test result, recorded revoked-identity re-pair and local uninstall cleanup behavior/limitations, and clarified that remote uninstall remains unimplemented.
 
 ### Verification
 - Focused fleet security/update/drain tests: 22 passed.

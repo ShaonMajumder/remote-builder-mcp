@@ -187,7 +187,7 @@ From **Nodes → [computer] → Remove / Revoke**:
 3. Active sessions are closed and queued jobs are discarded.
 4. Associated grants are reviewed/revoked according to the selected removal policy.
 5. The agent receives a revocation notice if online and removes its active credentials; if offline, it is rejected on its next connection.
-6. The Windows service can be uninstalled locally or through an explicitly authorized remote uninstall operation.
+6. The Windows service can currently be uninstalled locally. A remotely authorized uninstall operation is a planned capability and is not implemented yet.
 
 Uninstalling the agent must not silently remove the coordinator's audit history. The local uninstaller stops/removes the service, deletes the Program Files app directory, and removes the LocalAppData and ProgramData Robist NodeAgent state directories, including DPAPI-protected device-key blobs and worker certificates. This removes the app's credential files; it does not claim forensic erasure of storage media or revoke the coordinator record by itself. Revoke the worker from the main PC first, then uninstall. If the agent receives a signed revocation, a subsequent installer run detects the persisted revoked marker, removes both old identity directories, and requires a fresh invitation; enrollment creates a new device key and node ID and remains pending until the main PC approves it. The old coordinator node remains revoked and its audit history is retained.
 
@@ -775,6 +775,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 **Still required**
 - Certificate renewal/rotation and a dashboard-guided re-pair workflow for non-revoked but damaged/expired identities.
+- Implement and test explicitly authorized remote uninstall from the main PC; the current uninstaller is local-only.
 - Physical uninstall/reinstall acceptance; current cleanup removes application credential files but does not provide forensic media sanitization or automatically invoke coordinator revocation.
 - Dashboard update progress/logs, diagnostics and a secret-scrubbed support bundle.
 - Physical acceptance across main PC, GPU PC and work laptop.
