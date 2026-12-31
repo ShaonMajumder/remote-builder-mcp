@@ -131,4 +131,5 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 - Dashboard diagnostics/support bundles, physical multi-PC acceptance and full security/resilience acceptance.
 
 ### Commit
-- Pending final review and commit. Do not push unless explicitly requested.
+- Committed as `4464033` (`feat(fleet): cascade worker revocation across grants and jobs`).
+- Not pushed; do not push unless explicitly requested.

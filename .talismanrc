@@ -88,4 +88,4 @@ fileignoreconfig:
   - filename: tests/test_fleet_node_revocation.py
     checksum: 6e47998c379ed382cb3ac67ebe5c0c1a6f9f61ac797c8073dc3e685d710514ec
   - filename: docs/PHASE_5_NODE_REVOCATION_2026-12-31.md
-    checksum: 506633fc9523f30f84743c3b57055303881b3c5b72ecd75be3422862e574bf87
+    checksum: 7f0e01f5545b7e03da1e8c1d808fdb6dbc87c49907e008e0395a819b06f86b70
