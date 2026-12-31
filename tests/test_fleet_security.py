@@ -148,6 +148,53 @@ class FleetSecurityTests(unittest.TestCase):
                 self.db, self.identity_dir, node_id, now, nonce, cert, signature
             )
 
+    def test_revoked_worker_receives_coordinator_signed_drain_command(self):
+        invitation = fleet_security.create_invitation(
+            self.db, self.identity_dir, coordinator_url="https://main.example"
+        )
+        key, node_id, public_pem, proof = self._worker(invitation)
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, public_pem, proof, "GPU-PC", "Windows 11",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        cert = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )["envelope"]["certificate_pem"]
+        fleet_security.revoke_node(self.db, node_id)
+
+        now = int(__import__("time").time())
+        nonce = __import__("secrets").token_hex(24)
+        message = {
+            "protocol": "robist-fleet-heartbeat-v1",
+            "node_id": node_id,
+            "timestamp": now,
+            "nonce": nonce,
+        }
+        worker_signature = base64.b64encode(key.sign(fleet_security._canonical(message))).decode("ascii")
+        response = fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, nonce, cert, worker_signature,
+            connection_path="relay",
+        )
+        signed = response["signed_response"]
+        coordinator = fleet_security.ensure_identity(self.db, self.identity_dir)["identity_key"].public_key()
+        coordinator.verify(
+            base64.b64decode(response["coordinator_signature_b64"], validate=True),
+            fleet_security._canonical(signed),
+        )
+        self.assertEqual(signed["status"], "revoked")
+        self.assertEqual(signed["control_command"]["type"], "drain")
+        self.assertEqual(signed["control_command"]["node_id"], node_id)
+        self.assertEqual(signed["control_command"]["command_id"], nonce)
+        self.assertIsNone(signed["file_task"])
+        self.assertIsNone(signed["execution_task"])
+        self.assertIsNone(signed["comfyui_task"])
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "Replayed"):
+            fleet_security.verify_worker_heartbeat(
+                self.db, self.identity_dir, node_id, now, nonce, cert, worker_signature,
+                connection_path="relay",
+            )
+
     def test_worker_signed_telemetry_is_validated_and_persisted(self):
         invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
         key, node_id, public_pem, proof = self._worker(invitation)
@@ -227,10 +274,11 @@ class FleetSecurityTests(unittest.TestCase):
         nonce = __import__("secrets").token_hex(24)
         message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id, "timestamp": now, "nonce": nonce}
         signature = base64.b64encode(key.sign(fleet_security._canonical(message))).decode("ascii")
-        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "revoked"):
-            fleet_security.verify_worker_heartbeat(
-                self.db, self.identity_dir, node_id, now, nonce, cert, signature
-            )
+        response = fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, nonce, cert, signature
+        )
+        self.assertEqual(response["signed_response"]["status"], "revoked")
+        self.assertEqual(response["signed_response"]["control_command"]["type"], "drain")
 
     def test_invitation_is_single_use_and_revocation_blocks_provisioning(self):
         invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")

@@ -133,3 +133,35 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 ### Commit
 - Committed as `4464033` (`feat(fleet): cascade worker revocation across grants and jobs`).
 - Not pushed; do not push unless explicitly requested.
+
+## 2026-12-31 — Phase 5 signed remote drain and agent updates
+
+### Changes
+- Added a coordinator-signed final heartbeat response for revoked workers. The response is bound to the worker ID and heartbeat nonce, and does not accept telemetry/results or dispatch work. The worker verifies the command, cancels active AppContainer and ComfyUI work, persists local revoked state to prevent service-recovery reconnect loops, then exits its agent loop.
+- Added coordinator-side signed update releases in `fleet_updates.py`, persisted with target worker IDs, semantic version, HTTPS package URL, SHA-256, byte size and coordinator Ed25519 signature.
+- Added MCP tools `publish_fleet_agent_update` and `revoke_fleet_agent_update` (release revocation requires `confirmation="REVOKE"`). Release versions are monotonic; only explicitly targeted idle workers receive offers.
+- Added worker update verification and staging in `node_agent/update_manager.py`: manifest signature, target, HTTPS-only redirect policy, package size/hash, single-file ZIP structure and PE header checks.
+- Added `node_agent/apply_update.ps1` and installer/build integration. The helper stages on the install volume, backs up the current executable/version, restarts the service, waits for a fresh authenticated-heartbeat marker and restores the previous version on failed health confirmation.
+- Workers report failed release IDs through signed heartbeats; the coordinator suppresses repeat offers to that worker so it can resume normal job dispatch.
+- Fixed a cancellation poll race in `appcontainer_runtime.py`: a stop event already set before a process poll now wins over a same-interval process exit.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, `node_agent/README.md`, and added `docs/PHASE_5_SIGNED_DRAIN_UPDATES_2026-12-31.md` as the increment-specific report.
+
+### Verification
+- Focused fleet security/update/drain tests: 22 passed.
+- Full unittest discovery before identity lifecycle work: 78 passed, 1 skipped. Final full unittest discovery: **81 passed, 1 skipped** (symlink creation unavailable).
+- Added `tests/test_node_identity_lifecycle.py`; focused lifecycle/drain/update tests: 12 passed.
+- Rebuilt worker and setup executables plus versioned update ZIP. ZIP contains only `RobistNodeAgent.exe`; PE header validated. Build is unsigned because no organization Authenticode certificate is configured.
+- Python compilation passed for modified/new coordinator and worker modules.
+- PowerShell parser accepted `node_agent/apply_update.ps1`.
+- Windows PyInstaller build completed for `RobistNodeAgent.exe`, `RobistNodeSetup.exe` and `RobistNodeAgent-1.2.3-update.zip`; ZIP contains exactly `RobistNodeAgent.exe`, and build-info records its SHA-256 and size.
+- Build is an unsigned development build because no organization Authenticode certificate was configured. Live service replacement/rollback on a physical secondary worker remains unverified.
+
+### Remaining Phase 5 / Phase 6 work
+- Fresh-identity re-pair after signed revocation: installer retires the revoked LocalAppData/ProgramData identity state; the next enrollment generates a new device key and node ID and requires a new invitation/approval.
+- Uninstall removes both application identity directories (LocalAppData and ProgramData) plus Program Files after service removal. This is app-level file cleanup, not forensic sanitization and not coordinator-side revocation; revoke centrally first.
+- Certificate renewal/rotation and dashboard-guided recovery for non-revoked damaged/expired identities.
+- Dashboard update progress/logs, diagnostics and secret-scrubbed support bundles.
+- Physical multi-PC LAN/relay and live update/rollback acceptance, production Authenticode signing and independent security review.
+
+### Commit
+- Pending final review and commit. Do not push unless explicitly requested.

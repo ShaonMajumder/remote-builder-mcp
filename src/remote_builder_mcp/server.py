@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet, fleet_comfyui, fleet_execution, fleet_file_ops, fleet_security, fleet_transport, gpu_scheduler
+from . import fleet, fleet_comfyui, fleet_execution, fleet_file_ops, fleet_security, fleet_transport, fleet_updates, gpu_scheduler
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1459,6 +1459,45 @@ def revoke_fleet_node(node_id: str, confirmation: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def publish_fleet_agent_update(
+    version: str,
+    package_url: str,
+    package_sha256: str,
+    package_size_bytes: int,
+    target_node_ids: list[str],
+    session_id: str,
+    release_notes: str = "",
+) -> dict[str, Any]:
+    """Publish a coordinator-signed agent update manifest for an explicit staged set of worker nodes.
+
+    The ZIP at package_url must contain exactly RobistNodeAgent.exe. The package is
+    verified by signed SHA-256 and size on every worker before it is staged.
+    """
+    result = fleet_updates.publish_release(
+        DB_PATH, BASE_DIR / "logs" / "fleet_identity",
+        version=version, package_url=package_url, package_sha256=package_sha256,
+        package_size_bytes=package_size_bytes, target_node_ids=target_node_ids,
+        session_id=session_id, release_notes=release_notes,
+    )
+    _audit_log(
+        "publish_fleet_agent_update", "published", result["release_id"],
+        session_id=session_id,
+        detail=f"version={version};targets={len(result['target_node_ids'])};sha256={package_sha256}",
+    )
+    return result
+
+
+@mcp.tool()
+def revoke_fleet_agent_update(release_id: str, session_id: str, confirmation: str) -> dict[str, Any]:
+    """Revoke an agent update release; requires confirmation='REVOKE'."""
+    if confirmation != "REVOKE":
+        raise ValueError("Update release revocation requires confirmation='REVOKE'.")
+    result = fleet_updates.revoke_release(DB_PATH, release_id)
+    _audit_log("revoke_fleet_agent_update", "revoked", release_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
 def get_fleet_telemetry(node_id: str = "") -> dict[str, Any]:
     """Read signed, coordinator-validated hardware and health telemetry for one node or the fleet."""
     fleet.ensure_local_node(DB_PATH, BASE_DIR)
@@ -2395,6 +2434,8 @@ def main() -> None:
                 comfyui_result=payload.get("comfyui_result"),
                 active_comfyui_job_id=payload.get("active_comfyui_job_id"),
                 comfyui_progress=payload.get("comfyui_progress"),
+                agent_version=payload.get("agent_version"),
+                update_failed_release_id=payload.get("update_failed_release_id"),
             )
             return JSONResponse(result)
         except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError, fleet_execution.RemoteExecutionError, fleet_comfyui.ComfyUIError) as exc:

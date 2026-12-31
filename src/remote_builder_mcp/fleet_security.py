@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -793,6 +794,8 @@ def verify_worker_heartbeat(
     comfyui_result: dict[str, Any] | None = None,
     active_comfyui_job_id: str | None = None,
     comfyui_progress: dict[str, Any] | None = None,
+    agent_version: str | None = None,
+    update_failed_release_id: str | None = None,
 ) -> dict[str, Any]:
     """Authenticate worker heartbeat, telemetry and signed task results."""
     now = int(time.time())
@@ -802,6 +805,9 @@ def verify_worker_heartbeat(
         raise FleetSecurityError("Heartbeat nonce is malformed.")
     identity = ensure_identity(db_path, identity_dir)
     clean_telemetry = _validate_worker_telemetry(telemetry)
+    clean_agent_version = str(agent_version).strip() if agent_version is not None else None
+    if clean_agent_version is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?", clean_agent_version):
+        raise FleetSecurityError("Worker agent version is malformed.")
     try:
         cert = x509.load_pem_x509_certificate(certificate_pem.encode("ascii"))
         ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
@@ -843,6 +849,12 @@ def verify_worker_heartbeat(
             message["active_comfyui_job_id"] = active_comfyui_job_id
         if comfyui_progress is not None:
             message["comfyui_progress"] = comfyui_progress
+        if clean_agent_version is not None:
+            message["agent_version"] = clean_agent_version
+        if update_failed_release_id is not None:
+            if not isinstance(update_failed_release_id, str) or not update_failed_release_id.startswith("far_") or len(update_failed_release_id) > 80:
+                raise FleetSecurityError("Update failure release identifier is malformed.")
+            message["update_failed_release_id"] = update_failed_release_id
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -862,10 +874,8 @@ def verify_worker_heartbeat(
         ).fetchone()
         if not node or node["node_type"] != "worker":
             raise FleetSecurityError("Unknown worker identity.")
-        if node["status"] not in ("approved", "online", "offline") or not node["trusted"] or node["revoked_at"]:
-            raise FleetSecurityError("Worker is not approved or has been revoked.")
-        if node["credential_revoked"] is not None or int(node["credential_expires"]) <= now:
-            raise FleetSecurityError("Worker credential has expired or been revoked.")
+        if int(node["credential_expires"]) <= now:
+            raise FleetSecurityError("Worker credential has expired.")
         stored_cert = x509.load_pem_x509_certificate(str(node["certificate_pem"]).encode("ascii"))
         if cert.serial_number != stored_cert.serial_number or cert.public_bytes(serialization.Encoding.DER) != stored_cert.public_bytes(serialization.Encoding.DER):
             raise FleetSecurityError("Worker certificate does not match the coordinator registry.")
@@ -886,18 +896,58 @@ def verify_worker_heartbeat(
             )
         except sqlite3.IntegrityError as exc:
             raise FleetSecurityError("Replayed heartbeat nonce.") from exc
+
+        # A revoked worker may make one final authenticated heartbeat solely to
+        # receive a coordinator-signed drain command. Never accept its results,
+        # update its online state, or dispatch more work on this path.
+        if node["status"] == "revoked" or node["revoked_at"] is not None or node["credential_revoked"] is not None:
+            control_command = {
+                "type": "drain",
+                "reason": "worker_revoked",
+                "node_id": node_id,
+                "command_id": nonce,
+                "issued_at": now,
+            }
+            signed_response = {
+                "protocol": "robist-fleet-heartbeat-ack-v1",
+                "node_id": node_id,
+                "nonce": nonce,
+                "timestamp": now,
+                "status": "revoked",
+                "connection_path": connection_path,
+                "control_command": control_command,
+                "file_task": None,
+                "execution_task": None,
+                "comfyui_task": None,
+            }
+            conn.execute(
+                "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                (now, node_id, "worker_revocation_drain_delivered", f"command_id={nonce}"),
+            )
+            response_signature = identity["identity_key"].sign(_canonical(signed_response))
+            return {
+                "signed_response": signed_response,
+                "coordinator_signature_b64": base64.b64encode(response_signature).decode("ascii"),
+            }
+
+        if node["status"] not in ("approved", "online", "offline") or not node["trusted"]:
+            raise FleetSecurityError("Worker is not approved.")
+        if node["credential_revoked"] is not None:
+            raise FleetSecurityError("Worker credential has been revoked.")
+
         changed = node["status"] != "online" or node["connection_path"] != connection_path
         if clean_telemetry is not None:
             conn.execute(
                 """UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=?,
-                   telemetry_json=?,telemetry_at=? WHERE node_id=?""",
+                   telemetry_json=?,telemetry_at=?,agent_version=COALESCE(?,agent_version) WHERE node_id=?""",
                 (connection_path, now, json.dumps(clean_telemetry, separators=(",", ":")),
-                 clean_telemetry["collected_at"], node_id),
+                 clean_telemetry["collected_at"], clean_agent_version, node_id),
             )
         else:
             conn.execute(
-                "UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=? WHERE node_id=?",
-                (connection_path, now, node_id),
+                """UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=?,
+                   agent_version=COALESCE(?,agent_version) WHERE node_id=?""",
+                (connection_path, now, clean_agent_version, node_id),
             )
         if changed:
             conn.execute(
@@ -905,6 +955,15 @@ def verify_worker_heartbeat(
                 (now, node_id, "worker_connected", f"authenticated {connection_path} heartbeat"),
             )
 
+    if update_failed_release_id is not None:
+        from . import fleet_updates
+        try:
+            fleet_updates.mark_update_failed(
+                db_path, node_id, update_failed_release_id,
+                "Worker rejected or failed to stage the signed update package.",
+            )
+        except fleet_updates.FleetUpdateError as exc:
+            raise FleetSecurityError("Worker reported a failure for an invalid or untargeted update release.") from exc
     if file_result is not None:
         from . import fleet_file_ops
         fleet_file_ops.accept_result(db_path, node_id, file_result)
@@ -925,12 +984,18 @@ def verify_worker_heartbeat(
         cancel_execution_job_id = fleet_execution.get_cancel_request(db_path, node_id, active_execution_job_id)
     if active_comfyui_job_id:
         cancel_comfyui_job_id = fleet_comfyui.get_cancel_request(db_path, node_id, active_comfyui_job_id)
+    update_offer = None
     if not active_execution_job_id and not active_comfyui_job_id:
-        file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
-        if file_task is None:
-            execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
-        if file_task is None and execution_task is None:
-            comfyui_task = fleet_comfyui.claim_next_task(db_path, identity_dir, node_id)
+        from . import fleet_updates
+        current_version = clean_agent_version or str(node["agent_version"] or "0.0.0")
+        if clean_agent_version is not None:
+            update_offer = fleet_updates.get_update_offer(db_path, node_id, current_version)
+        if update_offer is None:
+            file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
+            if file_task is None:
+                execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
+            if file_task is None and execution_task is None:
+                comfyui_task = fleet_comfyui.claim_next_task(db_path, identity_dir, node_id)
     signed_response = {
         "protocol": "robist-fleet-heartbeat-ack-v1",
         "node_id": node_id,
@@ -943,6 +1008,7 @@ def verify_worker_heartbeat(
         "cancel_execution_job_id": cancel_execution_job_id,
         "comfyui_task": comfyui_task,
         "cancel_comfyui_job_id": cancel_comfyui_job_id,
+        "update_offer": update_offer,
     }
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {

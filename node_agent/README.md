@@ -32,7 +32,10 @@ The Node Agent service itself remains LocalSystem for machine-level service, tra
 - Telemetry is capped at 8 KiB, with up to eight disks, eight GPUs and ten process summaries. Process command lines, environment variables and file contents are not collected.
 - Phase 4B enables coordinator-signed, expiring file tasks (tree/search/read/write/edit/diff) over the existing LAN mTLS or signed relay heartbeat. Each task is bound to a worker node and a main-side session-scoped workspace grant; the worker returns a device-signed result. Worker path confinement and replay caching are enforced locally.
 - Phase 4C enables exact-executable, read-only jobs only after a separate main-side execution grant. The worker verifies the coordinator-signed task and runs it in a per-job AppContainer with no capabilities, Low integrity, a read-only workspace ACL, a private writable temp/profile area, a Job Object process tree, timeout/cancellation and a 64 KiB combined output limit. The token is checked before the process is resumed; local service-state files, workspace ACL changes and loopback networking are denied by tests.
-- Shell/script-host executables are denied. Allowlisted executables must reside inside the approved workspace or a trusted Windows/Program Files directory. Writable execution and project-mutating pytest workflows remain disabled until isolated workspace writeback is implemented. GPU jobs, desktop/process control and signed update execution are pending. The main coordinator remains the only authorization authority; the worker never accepts inbound unauthenticated requests.
+- Shell/script-host executables are denied. Allowlisted executables must reside inside the approved workspace or a trusted Windows/Program Files directory. Writable execution and project-mutating pytest workflows remain disabled until isolated workspace writeback is implemented. The main coordinator remains the only authorization authority; the worker never accepts inbound unauthenticated requests.
+- Revocation is delivered as a coordinator-signed heartbeat acknowledgement. A revoked worker verifies the command, cancels active execution and ComfyUI work, persists the revoked state locally, and exits its service loop; later service starts refuse to reconnect and revoked identities cannot receive further tasks.
+- Signed agent updates are offered only to explicitly targeted nodes and only when they are idle. The worker verifies the coordinator signature, target node, HTTPS URL, package size and SHA-256, stages a ZIP containing exactly RobistNodeAgent.exe, and launches the installed updater helper. The helper backs up the current executable, replaces it, restarts the service, waits for a fresh authenticated-heartbeat health marker and restores the previous executable/version if the check fails.
+- Build with scripts\build-fleet-agent.ps1 -Version 1.2.3. The output dist\RobistNodeAgent-1.2.3-update.zip contains exactly RobistNodeAgent.exe; dist\build-info.json records its SHA-256 and byte size. The executable is Authenticode-signed only when the organization signing certificate is configured; otherwise it is an unsigned development artifact. Host the ZIP at an HTTPS URL, then use the main MCP tool publish_fleet_agent_update with that URL, hash, size and an explicit target-node list. A failed package is reported by the worker and suppressed for that node so it can continue receiving jobs.
 
 ## Build and signing
 
@@ -40,13 +43,14 @@ From the repository root on Windows:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-fleet-agent.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-fleet-agent.ps1 -Version 1.2.3
 ```
 
 Outputs:
 - `dist\RobistNodeAgent.exe` — service executable.
-- `dist\RobistNodeSetup.exe` — self-contained installer.
-- `dist\build-info.json` — hashes and signing state.
+- `dist\RobistNodeSetup.exe` — self-contained installer with the updater helper bundled.
+- `dist\RobistNodeAgent-1.2.3-update.zip` — update package containing exactly `RobistNodeAgent.exe`.
+- `dist\build-info.json` — hashes, update package size and signing state. Host the ZIP over HTTPS and publish its URL/hash/size with `publish_fleet_agent_update` for an explicit list of worker node IDs.
 
 For production Authenticode signing, provision an organization-issued code-signing certificate with its private key in the CurrentUser or LocalMachine certificate store, set `ROBIST_SIGNING_CERT_THUMBPRINT`, and make `signtool.exe` available on PATH. The build script signs and verifies both executables. Without that certificate, the artifacts are unsigned development builds and must not be distributed as production-trusted installers.
 
@@ -55,4 +59,7 @@ For production Authenticode signing, provision an organization-issued code-signi
 - Physical installation/service lifecycle and the initial three-PC acceptance run have not yet been completed.
 - A production Authenticode signature is blocked on the organization's code-signing certificate.
 - The coordinator still uses the explicit SHA-256 first-trust ceremony until the offline Robist trust-root signing ceremony is completed.
-- Controlled read-only execution is implemented in code but has not been accepted on an installed secondary service; writable execution, GPU jobs, desktop/process control and independent security review remain pending.
+- Signed remote drain and signed staged agent update/rollback are implemented in code, but live service replacement/rollback has not been exercised on an installed secondary worker. Workers from pre-update builds need a one-time reinstall with the latest `RobistNodeSetup.exe` to install the updater helper and begin reporting their agent version; subsequent releases can be applied automatically.
+- Controlled read-only execution and ComfyUI dispatch are implemented in code; physical AppContainer, GPU-worker and LAN/relay acceptance remain pending.
+- A signed-revoked identity is retired locally before a fresh enrollment: setup removes the old LocalAppData/ProgramData agent state, generates a new device key and node ID, and requires a new invitation plus main-PC approval. Uninstall removes both application state directories and the Program Files app; revoke from the main PC first because local uninstall does not itself revoke the coordinator record. File deletion is not forensic media sanitization.
+- Certificate renewal, dashboard diagnostics, physical service acceptance and independent security review remain pending.

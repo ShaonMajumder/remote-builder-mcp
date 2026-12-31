@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import subprocess
@@ -57,9 +58,33 @@ def _migrate_state() -> Path:
     return program_data
 
 
+def _identity_status(path: Path) -> str:
+    try:
+        state = json.loads((path / "enrollment-state.json").read_text(encoding="utf-8"))
+        return str(state.get("status", ""))
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _remove_agent_state(path: Path) -> None:
+    # DPAPI blobs are ciphertext; unlinking the complete private state directory
+    # removes the app's remaining credential references without touching OS DPAPI.
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def _prepare_fresh_pairing(local: Path, machine: Path) -> bool:
+    if _identity_status(local) != "revoked" and _identity_status(machine) != "revoked":
+        return False
+    _remove_agent_state(local)
+    _remove_agent_state(machine)
+    return True
+
+
 def _ensure_enrolled() -> None:
     local = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Robist" / "NodeAgent"
     machine = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Robist" / "NodeAgent"
+    _prepare_fresh_pairing(local, machine)
     if (local / "device-key.dpapi").exists() or (machine / "device-key.dpapi").exists():
         return
     import tkinter as tk
@@ -126,7 +151,15 @@ def install() -> int:
         raise RuntimeError("RobistNodeAgent.exe is missing from the installer bundle.")
     target = root / "RobistNodeAgent.exe"
     shutil.copy2(source, target)
+    updater_candidates = [bundle_root / "apply_update.ps1", Path(__file__).resolve().with_name("apply_update.ps1")]
+    updater_source = next((candidate for candidate in updater_candidates if candidate.is_file()), None)
+    if updater_source is None:
+        raise RuntimeError("apply_update.ps1 is missing from the installer bundle.")
+    shutil.copy2(updater_source, root / "apply_update.ps1")
     state = _migrate_state()
+    version_file = state / "agent-version.txt"
+    if not version_file.exists():
+        version_file.write_text("0.0.0", encoding="ascii")
     subprocess.run(["icacls", str(state), "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"], check=True, capture_output=True)
     subprocess.run([str(target), "--startup", "auto", "install"], check=True)
     subprocess.run(
@@ -148,6 +181,10 @@ def uninstall() -> int:
         subprocess.run([str(exe), "stop"], check=False)
         subprocess.run([str(exe), "remove"], check=False)
     shutil.rmtree(root, ignore_errors=True)
+    local = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Robist" / "NodeAgent"
+    machine = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Robist" / "NodeAgent"
+    _remove_agent_state(local)
+    _remove_agent_state(machine)
     return 0
 
 

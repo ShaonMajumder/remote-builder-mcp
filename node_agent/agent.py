@@ -23,6 +23,7 @@ from node_agent.telemetry import collect_telemetry
 from node_agent.file_dispatch import execute_signed_file_task
 from node_agent.execution_dispatch import ExecutionRunner
 from node_agent.comfyui_dispatch import ComfyUIRunner
+from node_agent import update_manager
 
 
 def state_dir() -> Path:
@@ -37,6 +38,100 @@ def _dpapi_unprotect(raw: bytes) -> bytes:
 
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+class WorkerRevokedError(RuntimeError):
+    """Raised only after verifying the coordinator-signed worker revocation command."""
+
+
+class WorkerUpdateStarted(RuntimeError):
+    """Raised after a verified update has been staged and its updater helper launched."""
+
+
+def _accept_revocation_command(
+    signed: dict, node_id: str, nonce: str,
+    execution_runner: ExecutionRunner | None,
+    comfyui_runner: ComfyUIRunner | None,
+    state_path: Path,
+) -> None:
+    command = signed.get("control_command")
+    if (signed.get("status") != "revoked" or not isinstance(command, dict)
+            or command.get("type") != "drain"
+            or command.get("reason") != "worker_revoked"
+            or command.get("node_id") != node_id
+            or command.get("command_id") != nonce
+            or abs(int(command.get("issued_at", 0)) - int(time.time())) > 60):
+        raise RuntimeError("Coordinator revocation command is malformed or stale.")
+    if execution_runner:
+        active = execution_runner.active_job_id
+        if active:
+            execution_runner.cancel(active)
+    if comfyui_runner:
+        active = comfyui_runner.active_job_id
+        if active:
+            comfyui_runner.cancel(active)
+    state_file = state_path / "enrollment-state.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if state.get("node_id") != node_id:
+            raise RuntimeError("Local enrollment identity does not match the signed revocation command.")
+        state["status"] = "revoked"
+        state["revoked_at"] = int(command["issued_at"])
+        state["revocation_command_id"] = nonce
+        temporary = state_file.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(temporary, state_file)
+    except WorkerRevokedError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("Could not persist the coordinator-signed worker revocation state.") from exc
+    raise WorkerRevokedError("This worker has been revoked by its coordinator; active work was asked to stop.")
+
+
+def _mark_healthy(path: Path) -> None:
+    version = update_manager.installed_version(path)
+    payload = {"version": version, "timestamp": int(time.time()), "pid": os.getpid()}
+    temporary = path / "agent-health.json.tmp"
+    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path / "agent-health.json")
+
+
+def _update_failure_id(path: Path) -> str | None:
+    for filename in ("update-result.json", "update-failed.json"):
+        try:
+            payload = json.loads((path / filename).read_text(encoding="utf-8"))
+            status = str(payload.get("status", "failed"))
+            if filename == "update-result.json" and status not in ("rolled_back", "rollback_failed"):
+                continue
+            release_id = str(payload.get("release_id", ""))
+            if release_id.startswith("far_") and len(release_id) == 36:
+                return release_id
+        except Exception:
+            continue
+    return None
+
+
+def _handle_update_offer(signed: dict, node_id: str, coordinator_cert: x509.Certificate, path: Path) -> None:
+    offer = signed.get("update_offer")
+    if not offer:
+        return
+    try:
+        result = update_manager.stage_and_launch_update(
+            offer, node_id=node_id, coordinator_certificate=coordinator_cert, state_dir=path,
+        )
+        if result.get("status") == "staged":
+            raise WorkerUpdateStarted(f"Agent update {result['version']} staged; restarting for atomic replacement.")
+    except WorkerUpdateStarted:
+        raise
+    except Exception as exc:
+        manifest = offer.get("manifest", {}) if isinstance(offer, dict) else {}
+        release_id = str(manifest.get("release_id", ""))
+        if release_id.startswith("far_") and len(release_id) <= 80:
+            failure = {"release_id": release_id, "reason": str(exc)[:500], "failed_at": int(time.time())}
+            temporary = path / "update-failed.json.tmp"
+            temporary.write_text(json.dumps(failure, separators=(",", ":")), encoding="utf-8")
+            os.replace(temporary, path / "update-failed.json")
+        logging.getLogger("robist.node_agent").warning("Signed agent update was not applied: %s", exc)
 
 
 def _load_identity(path: Path):
@@ -67,7 +162,11 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
     message = {
         "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
         "timestamp": now, "nonce": nonce, "telemetry": telemetry,
+        "agent_version": update_manager.installed_version(state_path),
     }
+    update_failure_id = _update_failure_id(state_path)
+    if update_failure_id:
+        message["update_failed_release_id"] = update_failure_id
     if file_result is not None:
         message["file_result"] = file_result
     execution_result = execution_runner.peek_result() if execution_runner else None
@@ -104,8 +203,13 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
     coordinator_pub.verify(base64.b64decode(result["coordinator_signature_b64"], validate=True), _canonical(signed))
     if (signed.get("protocol") != "robist-fleet-heartbeat-ack-v1"
             or signed.get("node_id") != node_id or signed.get("nonce") != nonce
-            or signed.get("status") != "approved" or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
+            or signed.get("status") not in ("approved", "revoked")
+            or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
         raise RuntimeError("Coordinator heartbeat response identity/status mismatch.")
+    if signed.get("status") == "revoked":
+        _accept_revocation_command(signed, node_id, nonce, execution_runner, comfyui_runner, state_path)
+    _handle_update_offer(signed, node_id, coordinator_cert, state_path)
+    _mark_healthy(state_path)
     if execution_runner and execution_result is not None:
         execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
     if execution_runner and signed.get("cancel_execution_job_id"):
@@ -232,7 +336,11 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 "timestamp": now,
                 "nonce": nonce,
                 "telemetry": telemetry,
+                "agent_version": update_manager.installed_version(path),
             }
+            update_failure_id = _update_failure_id(path)
+            if update_failure_id:
+                message["update_failed_release_id"] = update_failure_id
             if pending_file_result is not None:
                 message["file_result"] = pending_file_result
             execution_result = execution_runner.peek_result() if execution_runner else None
@@ -253,7 +361,10 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
             signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
             wire_payload = {
                 "timestamp": now, "nonce": nonce, "signature_b64": signature, "telemetry": telemetry,
+                "agent_version": message["agent_version"],
             }
+            if update_failure_id:
+                wire_payload["update_failed_release_id"] = update_failure_id
             if pending_file_result is not None:
                 wire_payload["file_result"] = pending_file_result
             if execution_result is not None:
@@ -279,9 +390,14 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
             )
             if (signed.get("protocol") != "robist-fleet-heartbeat-ack-v1"
                     or signed.get("node_id") != state["node_id"] or signed.get("nonce") != nonce
-                    or signed.get("status") != "approved" or signed.get("connection_path") != "lan"
+                    or signed.get("status") not in ("approved", "revoked")
+                    or signed.get("connection_path") != "lan"
                     or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
                 raise RuntimeError("Main coordinator LAN heartbeat acknowledgement is invalid.")
+            if signed.get("status") == "revoked":
+                _accept_revocation_command(signed, str(state["node_id"]), nonce, execution_runner, comfyui_runner, path)
+            _handle_update_offer(signed, str(state["node_id"]), coordinator_cert, path)
+            _mark_healthy(path)
             if execution_runner and execution_result is not None:
                 execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
             if execution_runner and signed.get("cancel_execution_job_id"):
@@ -319,6 +435,9 @@ def run_agent(stop_event: threading.Event) -> None:
         node_id=str(state["node_id"]), coordinator_certificate=coordinator_cert, worker_key=key,
     )
     logger.info("Node Agent started for node %s", state.get("node_id"))
+    if state.get("status") == "revoked":
+        logger.error("This worker identity is revoked; refusing to reconnect.")
+        return
     if state.get("status") != "approved":
         raise RuntimeError("This worker is not approved.")
     cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
@@ -341,6 +460,14 @@ def run_agent(stop_event: threading.Event) -> None:
             if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert, execution_runner, comfyui_runner):
                 delay = 3.0
                 continue
+        except WorkerRevokedError as exc:
+            logger.error("%s", exc)
+            stop_event.set()
+            break
+        except WorkerUpdateStarted as exc:
+            logger.info("%s", exc)
+            stop_event.set()
+            break
         except Exception as exc:
             logger.info("LAN channel unavailable; trying HTTPS relay: %s", exc)
         try:
@@ -350,6 +477,14 @@ def run_agent(stop_event: threading.Event) -> None:
             )
             delay = 10.0
             stop_event.wait(15.0)
+        except WorkerRevokedError as exc:
+            logger.error("%s", exc)
+            stop_event.set()
+            break
+        except WorkerUpdateStarted as exc:
+            logger.info("%s", exc)
+            stop_event.set()
+            break
         except Exception as exc:
             logger.warning("Coordinator heartbeat failed: %s", exc)
             stop_event.wait(delay + random.uniform(0, min(delay * 0.25, 5.0)))

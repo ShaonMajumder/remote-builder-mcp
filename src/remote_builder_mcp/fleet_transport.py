@@ -82,6 +82,8 @@ def _serve_client(raw: socket.socket, context: ssl.SSLContext, db_path: Path, id
                         comfyui_result=payload.get("comfyui_result"),
                         active_comfyui_job_id=payload.get("active_comfyui_job_id"),
                         comfyui_progress=payload.get("comfyui_progress"),
+                        agent_version=payload.get("agent_version"),
+                        update_failed_release_id=payload.get("update_failed_release_id"),
                     )
                     writer.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
                     writer.flush()

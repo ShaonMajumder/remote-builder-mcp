@@ -6,21 +6,21 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 84cf9f80830bc2b13e5c7a7bc2b6f67f9c9659d8258762e710e5c136a5702a89
+    checksum: 4a2f87ea665188ad7bcd1dde6be3cd492314a7b11d0366dd72b4490f76ef9924
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
-    checksum: e5f30cf3380755e0f376eac2c278b774dd5b631367f5c024609eb6a73d553c3f
+    checksum: b1760084e52c31dac76b2ba7a8a93ceeee26806c6030806d7504884fc4468084
   - filename: AGENT-fleet-phase2-enrollment.md
     checksum: 9eeb9312471a69dd674941675135546893e7d759d261ffd34d839d390835c84f
   - filename: tests/test_fleet_security.py
-    checksum: 3192e2819d1b8b18841b9489fcf1da9e1ec4b598ff09707a41130056b4c7d8eb
+    checksum: 92a01d28770355a9bb8b595535f881c4e0b6a0ea63edb855124c80a52138550b
   - filename: node_agent/enroll.py
     checksum: a28173149ef611193110e1bbc0324e430a877007ac537404ce908435a6e8c655
   - filename: src/remote_builder_mcp/fleet_security.py
-    checksum: 9c379cd550a6557bddb94cf41df1c7703289adeacc5d4624972f0e7c24528cee
+    checksum: 53fa6bcb514bb7edb51366122e3b7cfaf9c269c9dc2994c5aea9a84bad041600
   - filename: node_agent/README.md
-    checksum: 495f29e33a55d41721a4dfa82deb4113b943edbb432332d7b016b1d65c91a4b3
+    checksum: 521e4b827c43aebc963d796a43016d0c30fb8314526abe8b948ec0b50e660679
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: tests/test_fleet_transport.py
@@ -28,11 +28,11 @@ fileignoreconfig:
   - filename: AGENT-fleet-phase2-packaging-phase3-transport.md
     checksum: bab153edb2c3883a29b38d38caec697617a1c5dfeccd508a035c7aa9fe2ffe4c
   - filename: src/remote_builder_mcp/fleet_transport.py
-    checksum: 928400417efa62b23a992d77e60d4dabb0cbd86fa4248f7269c484b553fac18f
+    checksum: ce95683daa6648188aa2eb72f2f5d748f69e8ec845e2b0e0e8102e47db090fae
   - filename: node_agent/installer.py
-    checksum: c08170820db12da499c2737737ba230eca01d577655fea92b7023d95f7f88ec9
+    checksum: 48fc2560b95735ca2cb5a29c2f806fd3978bed50f4a6c4bc568ca7dd5c29b3c3
   - filename: node_agent/agent.py
-    checksum: 8b8d33943e025dfd715b42a399adc40b35a8429d8d448e31ada3d1d4d6ef7362
+    checksum: 0c72f9c6cf5f145b0a5ec8db70041b05effb9cc50d7d72eb4d0a1674d937c5a2
   - filename: AGENT-fleet-phase4a-telemetry.md
     checksum: a60b2d1962411079936e190f7fc3480e3f438387d2b42578abc3216498713d45
   - filename: node_agent/telemetry.py
@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: 1b0360ba4ed0c2e9a27b6f55d4e896348e1df8d9fe9836b6cde7ecf7f0be6975
+    checksum: 9b97b712af1bc78fbc534693a9cc79f29c1180e52a44eb5a74e8ec82c521d4ec
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -68,7 +68,7 @@ fileignoreconfig:
   - filename: node_agent/execution_dispatch.py
     checksum: c81f60515f1e7a82234409b18e342deb60122b7479d2dfe0592887a0326fdab6
   - filename: node_agent/agent.py
-    checksum: 8b8d33943e025dfd715b42a399adc40b35a8429d8d448e31ada3d1d4d6ef7362
+    checksum: 0c72f9c6cf5f145b0a5ec8db70041b05effb9cc50d7d72eb4d0a1674d937c5a2
   - filename: tests/test_fleet_transport.py
     checksum: ba10045996eff0ef4bb49ad7bca58ebcafd93fe148df4d1b65ef68480dd61d9f
   - filename: node_agent/appcontainer_runtime.py
@@ -89,3 +89,19 @@ fileignoreconfig:
     checksum: 6e47998c379ed382cb3ac67ebe5c0c1a6f9f61ac797c8073dc3e685d710514ec
   - filename: docs/PHASE_5_NODE_REVOCATION_2026-12-31.md
     checksum: 7f0e01f5545b7e03da1e8c1d808fdb6dbc87c49907e008e0395a819b06f86b70
+  - filename: docs/PHASE_5_SIGNED_DRAIN_UPDATES_2026-12-31.md
+    checksum: 9e9127409e7a1dbd0ed8b44dcd3908ace10ad5e539d7b6d78b4a4d3b10d5634a
+  - filename: src/remote_builder_mcp/fleet_updates.py
+    checksum: a5f645695f5173fced1ddcfb9f5f830d361416e3be4996316b3e3f5648d6b259
+  - filename: tests/test_fleet_updates.py
+    checksum: d4e80a1727964a4287014557aa18020701ce35014e6014a0ad1013399f247cbe
+  - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
+    checksum: 4a2f87ea665188ad7bcd1dde6be3cd492314a7b11d0366dd72b4490f76ef9924
+  - filename: node_agent/update_manager.py
+    checksum: 3859ccd0589a25e6c99b62567590b6ce6d249b71c0f3ec803a576b5a9a359afe
+  - filename: node_agent/README.md
+    checksum: 521e4b827c43aebc963d796a43016d0c30fb8314526abe8b948ec0b50e660679
+  - filename: tests/test_fleet_security.py
+    checksum: 92a01d28770355a9bb8b595535f881c4e0b6a0ea63edb855124c80a52138550b
+  - filename: AGENT.md
+    checksum: 9b97b712af1bc78fbc534693a9cc79f29c1180e52a44eb5a74e8ec82c521d4ec

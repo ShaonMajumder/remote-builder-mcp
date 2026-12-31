@@ -285,21 +285,23 @@ def run_isolated(
         deadline = time.monotonic() + timeout
         status = "completed"
         while True:
-            wait = kernel32.WaitForSingleObject(process_info.hProcess, 100)
-            if wait == 0:
-                break
-            if wait != 0x102:
-                raise base._win_error("Process wait failed")
-            if output_overflow.is_set():
-                status = "output_limit"
-                kernel32.TerminateJobObject(job, 1)
-                kernel32.WaitForSingleObject(process_info.hProcess, 5000)
-                break
+            # Cancellation is authoritative when requested before this poll,
+            # even if a short process exits during the same scheduling interval.
             if stop_event is not None and stop_event.is_set():
                 status = "cancelled"
                 kernel32.TerminateJobObject(job, 1)
                 kernel32.WaitForSingleObject(process_info.hProcess, 5000)
                 break
+            if output_overflow.is_set():
+                status = "output_limit"
+                kernel32.TerminateJobObject(job, 1)
+                kernel32.WaitForSingleObject(process_info.hProcess, 5000)
+                break
+            wait = kernel32.WaitForSingleObject(process_info.hProcess, 100)
+            if wait == 0:
+                break
+            if wait != 0x102:
+                raise base._win_error("Process wait failed")
             if time.monotonic() >= deadline:
                 status = "timeout"
                 kernel32.TerminateJobObject(job, 1)

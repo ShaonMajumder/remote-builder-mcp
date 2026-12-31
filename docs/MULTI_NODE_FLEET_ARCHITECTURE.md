@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 and Phase 4A–4D are implemented in code. Phase 5 is partially implemented: worker revocation now invalidates its certificate and grants, cancels coordinator-tracked jobs, and releases its GPU reservations; signed agent updates, staged rollout/rollback, secure re-pair, credential cleanup and diagnostics remain pending. Phase 6 security/resilience acceptance is pending. Physical LAN/relay and GPU-worker acceptance, production Authenticode signing and independent security review remain release gates. Writable remote execution remains disabled; Phase 4C is exact-executable, read-only AppContainer execution only.
+**Status:** Phases 1–3 and Phase 4A–4D are implemented in code. Phase 5 now includes coordinator-signed worker drain commands, a signed targeted agent update/rollback pipeline, fresh-identity re-pair after revocation, and local machine/user identity-state cleanup on uninstall. Certificate renewal, dashboard diagnostics and physical acceptance remain pending. Phase 6 security/resilience acceptance is pending. Physical LAN/relay and GPU-worker acceptance, production Authenticode signing and independent security review remain release gates. Writable remote execution remains disabled; Phase 4C is exact-executable, read-only AppContainer execution only.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -28,12 +28,14 @@ The main PC remains the only MCP endpoint and authorization control plane. Secon
 | Phase 4B — Remote file operations | Implemented in code — physical LAN/relay acceptance pending |
 | Phase 4C — Controlled remote execution | Implemented in code — exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
 | Phase 4D — GPU workload orchestration | Implemented in code — physical GPU-worker/ComfyUI acceptance pending |
-| Phase 5 — Updates, revocation and recovery | Partial — worker revocation cascade and MCP action implemented; signed updates, rollback, secure re-pair and credential cleanup pending |
+| Phase 5 — Updates, revocation and recovery | Partial — signed drain, signed update/rollback, revoked-node fresh-identity re-pair and local uninstall credential-state cleanup implemented; certificate renewal, diagnostics and physical acceptance pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
 **Current implementation increment:** Phase 4D adds a constrained ComfyUI workflow lifecycle to the Phase 4A–4C fleet foundation. Approved templates use a fixed built-in node/input allowlist and explicit parameter bindings; jobs require a live session-owned GPU reservation and workspace approval. The coordinator signs node-bound task envelopes, verifies worker-signed progress/results, and enforces bounded image artifacts. The worker only calls its own loopback ComfyUI API. Phase 4C remains read-only AppContainer execution with exact executable allowlists; writable workspace execution is intentionally rejected. Physical worker and GPU validation remain release gates.
+
+**Current implementation increment — Phase 5 drain and updates:** Worker revocation now returns a coordinator-signed drain command on the worker's next authenticated heartbeat. The agent verifies the command, cancels active execution/ComfyUI work and exits. The coordinator can publish signed update manifests for explicitly selected workers; idle workers verify and download the package, stage a replacement executable, and use the installed PowerShell helper to restart, health-check and roll back. Full physical service lifecycle acceptance, production signing, secure re-pair and complete uninstall cleanup remain release gates.
 
 ---
 
@@ -187,7 +189,7 @@ From **Nodes → [computer] → Remove / Revoke**:
 5. The agent receives a revocation notice if online and removes its active credentials; if offline, it is rejected on its next connection.
 6. The Windows service can be uninstalled locally or through an explicitly authorized remote uninstall operation.
 
-Uninstalling the agent must not silently remove the coordinator's audit history. Reinstalling a removed device requires a fresh invitation and approval.
+Uninstalling the agent must not silently remove the coordinator's audit history. The local uninstaller stops/removes the service, deletes the Program Files app directory, and removes the LocalAppData and ProgramData Robist NodeAgent state directories, including DPAPI-protected device-key blobs and worker certificates. This removes the app's credential files; it does not claim forensic erasure of storage media or revoke the coordinator record by itself. Revoke the worker from the main PC first, then uninstall. If the agent receives a signed revocation, a subsequent installer run detects the persisted revoked marker, removes both old identity directories, and requires a fresh invitation; enrollment creates a new device key and node ID and remains pending until the main PC approves it. The old coordinator node remains revoked and its audit history is retained.
 
 ---
 
@@ -534,7 +536,7 @@ The user should not operate this state machine. It exists to make the service re
 
 ## 10. Updates and software lifecycle
 
-**Implementation status:** This section is the target design, not a claim that updates are implemented. There is currently no signed agent-update manifest/package pipeline, staged rollout, active-job drain, atomic replacement, post-update health check or rollback. The local installer has an uninstall entry point, but ProgramData identity cleanup and coordinated revocation are incomplete.
+**Implementation status:** The signed update pipeline is implemented in code. The coordinator publishes Ed25519-signed manifests for explicit target-node lists; the worker verifies the coordinator signature, target identity, HTTPS-only download, signed package size and SHA-256 before staging. Updates are offered only while a worker is idle, so new jobs are drained until the update is applied or rejected. The Windows updater uses a same-volume staged executable and backup, restarts the service, waits for a fresh authenticated-heartbeat health marker, and restores the previous executable/version if health confirmation fails. Workers report failed releases so the coordinator suppresses repeat offers to that node. Workers from pre-update builds need a one-time reinstall with the latest `RobistNodeSetup.exe` to bootstrap version reporting and install the updater helper. Live service replacement and rollback still require physical worker acceptance; production Authenticode signing remains a release gate.
 
 The main dashboard is the single place to view fleet agent versions and rollout health.
 
@@ -546,7 +548,7 @@ The main dashboard is the single place to view fleet agent versions and rollout 
 - No update may replace trust roots, coordinator identities or CA keys without the separate authenticated key-rotation procedure.
 - Main PC updates continue to use the existing repository/startup workflow; this proposal does not require a new main-node service installer.
 
-Uninstall currently has a local installer entry point that stops/removes the service and deletes the Program Files application directory. It does not yet securely remove the machine-scope DPAPI identity under ProgramData or coordinate a server-side revoke; those steps must be completed before describing uninstall as full credential cleanup. Coordinator-side revocation is implemented separately and retains an audit record.
+Uninstall now stops/removes the Windows service, deletes the Program Files application directory, and removes the LocalAppData and ProgramData Robist NodeAgent state directories (including the DPAPI-protected device key and worker certificates). This is application-level credential-file cleanup, not a guarantee of forensic media erasure, and it does not itself revoke the coordinator-side node. The operator must revoke from the main PC first; coordinator audit history remains intact. A previously revoked installation is reset to a fresh key and new node ID when the operator starts setup with a new invitation; approval is required again.
 
 ---
 
@@ -563,7 +565,9 @@ Candidate tools (exact schemas to be finalized during implementation):
 | `node_health_check` | Bounded health probe using fresh worker-signed telemetry | Read-only |
 | `get_fleet_telemetry` | Read the latest validated CPU, RAM, disk, GPU and process snapshot for one node or the fleet | Read-only |
 | `request_node_pairing` | Create/view an invitation | Admin-gated |
-| `revoke_fleet_node` | Permanently revoke a secondary worker, invalidate its grants, cancel coordinator-tracked jobs and release GPU reservations; requires `confirmation="REVOKE"` | Admin-gated |
+| `revoke_fleet_node` | Permanently revoke a secondary worker, invalidate its grants, cancel coordinator-tracked jobs, release GPU reservations and send a signed drain command on its next authenticated heartbeat; requires `confirmation="REVOKE"` | Admin-gated |
+| `publish_fleet_agent_update` | Publish a coordinator-signed update manifest for an explicit staged set of worker nodes | Admin-gated |
+| `revoke_fleet_agent_update` | Revoke a published update release; requires `confirmation="REVOKE"` | Admin-gated |
 | `rename_node` | Change display nickname | Admin-gated |
 | `node_make_tree`, `node_search_files`, `node_read_file` | Remote file inspection | Workspace approval |
 | `node_write_file`, `node_apply_diff` | Remote file mutation | Write approval |
@@ -741,18 +745,32 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 ### Phase 5 -- Updates, removal and operational polish (partial)
 
-**Implemented in this increment — worker revocation cascade**
+**Implemented — worker revocation and signed remote drain**
 - Added the MCP action `revoke_fleet_node`; destructive revocation requires the exact confirmation string `REVOKE`. The main coordinator is never revocable.
-- Revocation is transactional at the coordinator database boundary: marks the worker revoked/untrusted/offline, revokes its registered client certificate, revokes its remote workspace and execution grants, cancels queued/dispatched file and execution jobs plus queued/dispatched/running ComfyUI jobs, and releases every active GPU reservation for that node.
-- Records a revocation event with cancellation and reservation counts. Repeated revocation is rejected rather than silently treated as a new action.
-- Automated tests cover grant/certificate/job/reservation cascade, main-node protection and repeat-revoke rejection.
-- Important limitation: this is coordinator-side revocation, not a remote kill switch. A worker already executing a local process or ComfyUI prompt may continue until its local operation ends or times out because the current heartbeat protocol does not yet deliver a signed revocation/drain command to an already-connected agent. The coordinator rejects subsequent heartbeats and all future tasks. Immediate remote termination must be implemented and tested before claiming complete revocation/recovery acceptance.
+- Revocation invalidates the worker certificate and grants, cancels coordinator-tracked file/execution/ComfyUI jobs, releases the worker's GPU reservations and records an audit event.
+- A revoked worker can make a final proof-of-possession heartbeat using its registered certificate. The coordinator verifies the worker signature and nonce, then returns a coordinator-signed `status=revoked` acknowledgement with a node-bound, nonce-bound drain command. That special response does not accept telemetry/results, mark the worker online or dispatch tasks.
+- The worker verifies the coordinator signature and command binding, requests cancellation of its active AppContainer execution and ComfyUI prompt, persists `status=revoked` in its protected local enrollment state, and exits its agent service loop. Subsequent Windows service restarts read that local state and refuse to reconnect, preventing a recovery-policy restart loop.
+- If the worker is offline when revoked, it receives the drain command only when it reconnects. A worker that cannot reach the coordinator cannot receive a remote command; its already-running local work remains bounded by its local timeout/cancellation behavior.
+- Automated tests cover the signed drain acknowledgement, nonce replay rejection, worker-side active-runner cancellation, invalid command rejection, revocation cascade and main-node protection.
+
+**Implemented — signed staged agent update and rollback pipeline**
+- Added `publish_fleet_agent_update` and `revoke_fleet_agent_update` MCP tools. Publishing requires a semantic version, HTTPS package URL, SHA-256, byte size and explicit target worker IDs. Release manifests are signed with the coordinator Ed25519 identity key; versions must increase monotonically. Revocation requires `confirmation="REVOKE"`.
+- Workers report their version in the signed heartbeat. The coordinator offers a release only to its target nodes and only when the worker is idle; while an update is offered, no new file/execution/ComfyUI task is dispatched to that worker.
+- The worker verifies the manifest signature, protocol, target node, version, HTTPS URL, package size and SHA-256. HTTPS redirects cannot downgrade to HTTP. The update ZIP must contain exactly `RobistNodeAgent.exe`; its extracted size and Windows PE header are checked before staging.
+- The worker launches the installed `apply_update.ps1` helper. It stages the new executable on the install volume, backs up the current executable/version, stops and replaces the service binary, restarts the service and waits for a fresh authenticated-heartbeat health marker. If health confirmation fails, it restores the previous executable/version and restarts the previous service. The worker reports a failed release on its next signed heartbeat; the coordinator suppresses repeat offers for that node rather than blocking its jobs indefinitely.
+- `scripts/build-fleet-agent.ps1 -Version 1.2.3` builds the service and installer, bundles the updater helper into the installer, and emits `dist/RobistNodeAgent-1.2.3-update.zip` plus its SHA-256 and size in `dist/build-info.json`. The ZIP contains only the agent executable. Host the ZIP over HTTPS and publish its metadata through the MCP tool.
+- Automated tests cover manifest signing/verification, target restrictions, monotonic versioning, failed-release suppression, package hash/size validation, archive contents, staging and updater launch. The PowerShell updater parses successfully, and the Windows development build completed.
+
+**Verification and release boundary**
+- Full unittest discovery: **78 passed, 1 skipped** (symlink creation unavailable).
+- Python compilation passed for the modified coordinator and worker modules.
+- PowerShell updater syntax validation passed. PyInstaller produced the agent, setup installer and update ZIP; the current build is explicitly an **unsigned development build** because no organization Authenticode certificate is configured.
+- The actual service stop/replace/restart/health-failure rollback has not been exercised on a separately installed physical worker. Treat live update/rollback, three-PC LAN/relay behavior, production Authenticode signing and independent security review as release gates.
 
 **Still required**
-- Signed agent update manifests and package hashes, staged rollout, active-job draining, atomic install, post-update health check and rollback.
-- Secure re-pair and certificate renewal/rotation procedures.
-- Complete uninstall with service removal and secure ProgramData credential cleanup, coordinated with coordinator revocation.
-- Dashboard logs, diagnostics and a secret-scrubbed support bundle.
+- Certificate renewal/rotation and a dashboard-guided re-pair workflow for non-revoked but damaged/expired identities.
+- Physical uninstall/reinstall acceptance; current cleanup removes application credential files but does not provide forensic media sanitization or automatically invoke coordinator revocation.
+- Dashboard update progress/logs, diagnostics and a secret-scrubbed support bundle.
 - Physical acceptance across main PC, GPU PC and work laptop.
 
 ### Phase 6 -- Security and resilience release gate
@@ -865,4 +883,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phases 1–4D are implemented in code and covered by automated tests, but physical worker/GPU acceptance remains outstanding. Phase 5 is partial: coordinator-side worker revocation and its grant/job/reservation cascade are implemented; signed updates/rollback, secure re-pair, full credential cleanup, diagnostics and authenticated immediate-stop delivery to an active worker remain incomplete. Phase 6 security/resilience acceptance is not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Writable remote execution and unrestricted shell execution remain prohibited.
+**Implementation boundary:** Phases 1–4D are implemented in code and covered by automated tests, but physical worker/GPU acceptance remains outstanding. Phase 5 is partial: coordinator-side revocation now returns a signed drain command to the revoked worker, which cancels active execution/ComfyUI work and exits its service loop; the signed staged update pipeline verifies release manifests and package hashes, drains new work, replaces the executable with backup and rolls back if an authenticated-heartbeat health check fails. Live Windows service replacement/rollback, certificate renewal, dashboard diagnostics and physical acceptance remain outstanding. Fresh-identity re-pair after signed revocation and LocalAppData/ProgramData application credential-file cleanup are implemented; they still require installed-worker acceptance. Phase 6 security/resilience acceptance is not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Writable remote execution and unrestricted shell execution remain prohibited.
