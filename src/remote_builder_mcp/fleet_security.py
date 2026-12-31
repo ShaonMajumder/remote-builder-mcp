@@ -727,6 +727,9 @@ def verify_worker_heartbeat(
     file_result: dict[str, Any] | None = None,
     execution_result: dict[str, Any] | None = None,
     active_execution_job_id: str | None = None,
+    comfyui_result: dict[str, Any] | None = None,
+    active_comfyui_job_id: str | None = None,
+    comfyui_progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Authenticate worker heartbeat, telemetry and signed task results."""
     now = int(time.time())
@@ -769,6 +772,14 @@ def verify_worker_heartbeat(
             if not isinstance(active_execution_job_id, str) or not active_execution_job_id or len(active_execution_job_id) > 128:
                 raise FleetSecurityError("Active execution job identifier is malformed.")
             message["active_execution_job_id"] = active_execution_job_id
+        if comfyui_result is not None:
+            message["comfyui_result"] = comfyui_result
+        if active_comfyui_job_id is not None:
+            if not isinstance(active_comfyui_job_id, str) or not active_comfyui_job_id or len(active_comfyui_job_id) > 128:
+                raise FleetSecurityError("Active ComfyUI job identifier is malformed.")
+            message["active_comfyui_job_id"] = active_comfyui_job_id
+        if comfyui_progress is not None:
+            message["comfyui_progress"] = comfyui_progress
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -837,16 +848,26 @@ def verify_worker_heartbeat(
     if execution_result is not None:
         from . import fleet_execution
         fleet_execution.accept_result(db_path, node_id, execution_result)
-    from . import fleet_file_ops, fleet_execution
+    from . import fleet_file_ops, fleet_execution, fleet_comfyui
+    if comfyui_progress is not None:
+        fleet_comfyui.accept_progress(db_path, node_id, comfyui_progress)
+    if comfyui_result is not None:
+        fleet_comfyui.accept_result(db_path, node_id, comfyui_result)
     file_task = None
     execution_task = None
+    comfyui_task = None
     cancel_execution_job_id = None
+    cancel_comfyui_job_id = None
     if active_execution_job_id:
         cancel_execution_job_id = fleet_execution.get_cancel_request(db_path, node_id, active_execution_job_id)
-    else:
+    if active_comfyui_job_id:
+        cancel_comfyui_job_id = fleet_comfyui.get_cancel_request(db_path, node_id, active_comfyui_job_id)
+    if not active_execution_job_id and not active_comfyui_job_id:
         file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
         if file_task is None:
             execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
+        if file_task is None and execution_task is None:
+            comfyui_task = fleet_comfyui.claim_next_task(db_path, identity_dir, node_id)
     signed_response = {
         "protocol": "robist-fleet-heartbeat-ack-v1",
         "node_id": node_id,
@@ -857,6 +878,8 @@ def verify_worker_heartbeat(
         "file_task": file_task,
         "execution_task": execution_task,
         "cancel_execution_job_id": cancel_execution_job_id,
+        "comfyui_task": comfyui_task,
+        "cancel_comfyui_job_id": cancel_comfyui_job_id,
     }
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {

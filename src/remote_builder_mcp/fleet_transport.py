@@ -79,6 +79,9 @@ def _serve_client(raw: socket.socket, context: ssl.SSLContext, db_path: Path, id
                         file_result=payload.get("file_result"),
                         execution_result=payload.get("execution_result"),
                         active_execution_job_id=payload.get("active_execution_job_id"),
+                        comfyui_result=payload.get("comfyui_result"),
+                        active_comfyui_job_id=payload.get("active_comfyui_job_id"),
+                        comfyui_progress=payload.get("comfyui_progress"),
                     )
                     writer.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
                     writer.flush()

@@ -81,3 +81,26 @@ Resume implementation from `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, continue unf
 - Focused scheduler tests: 8 passed.
 - Full suite: 56 passed, 1 skipped (symlink creation unavailable).
 - Python compilation and MCP registration checks passed (42 tools).
+
+## 2026-12-31 — Multi-node fleet Phase 4D ComfyUI workload lifecycle
+
+### Request
+Continue Phase 4D after GPU-node selection and VRAM reservations: implement approved ComfyUI workflow templates, signed job dispatch/progress/cancellation, bounded artifact retrieval, tests, documentation and commit.
+
+### Changes
+- Added `src/remote_builder_mcp/fleet_comfyui.py` for session-owned approved templates, strict built-in node/input allowlisting, declared parameter bindings, reservation-backed job queueing, signed task envelopes, signed progress/result validation, cancellation, expiry, template revocation, artifact verification and job retrieval.
+- Added `node_agent/comfyui_dispatch.py` and integrated `ComfyUIRunner` into both LAN and HTTPS-relay heartbeats. The worker talks only to local ComfyUI at `127.0.0.1:8188`, verifies coordinator signatures, polls jobs, handles cancellation, and returns worker-signed bounded artifacts.
+- Added MCP tools for template registration/list/revocation and workflow submission/status/cancellation.
+- Hardened result validation for image magic bytes, MIME, size, SHA-256 and filenames; tightened output filename/subfolder validation; fixed reservation release on queued-job expiry; aligned the job expiry and execution timeout.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` with the Phase 4D lifecycle, trust boundaries, limits, MCP tools, operational constraints and remaining physical acceptance gates.
+- Added `docs/PHASE_4D_COMFYUI_IMPLEMENTATION_2026-12-31.md` as the increment-specific implementation and verification report.
+
+### Verification
+- Focused ComfyUI tests: 9 passed.
+- Full unittest discovery: 65 tests passed, 1 skipped (symlink creation unavailable).
+- Python compilation passed for all modified/new Python modules.
+- `pytest` is not installed in the project virtual environment; the repository's unittest suite was used.
+- Real ComfyUI GPU smoke test and physical LAN/relay worker acceptance remain pending.
+
+### Commit
+- Pending final diff review and commit. Do not push unless explicitly requested.

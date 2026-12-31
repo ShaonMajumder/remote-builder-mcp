@@ -22,6 +22,7 @@ from cryptography.x509.oid import NameOID
 from node_agent.telemetry import collect_telemetry
 from node_agent.file_dispatch import execute_signed_file_task
 from node_agent.execution_dispatch import ExecutionRunner
+from node_agent.comfyui_dispatch import ComfyUIRunner
 
 
 def state_dir() -> Path:
@@ -58,7 +59,8 @@ def _load_identity(path: Path):
 def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: str,
                      coordinator_cert: x509.Certificate, state_path: Path,
                      file_result: dict | None = None,
-                     execution_runner: ExecutionRunner | None = None) -> dict | None:
+                     execution_runner: ExecutionRunner | None = None,
+                     comfyui_runner: ComfyUIRunner | None = None) -> dict | None:
     now = int(time.time())
     nonce = os.urandom(24).hex()
     telemetry = collect_telemetry()
@@ -74,6 +76,15 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
         message["execution_result"] = execution_result
     if active_execution_job_id:
         message["active_execution_job_id"] = active_execution_job_id
+    comfyui_result = comfyui_runner.peek_result() if comfyui_runner else None
+    active_comfyui_job_id = comfyui_runner.active_job_id if comfyui_runner else None
+    comfyui_progress = comfyui_runner.peek_progress() if comfyui_runner else None
+    if comfyui_result is not None:
+        message["comfyui_result"] = comfyui_result
+    if active_comfyui_job_id:
+        message["active_comfyui_job_id"] = active_comfyui_job_id
+    if comfyui_progress is not None:
+        message["comfyui_progress"] = comfyui_progress
     signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
     payload = {**message, "certificate_pem": cert_pem, "signature_b64": signature}
     request = urllib.request.Request(
@@ -99,6 +110,13 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
         execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
     if execution_runner and signed.get("cancel_execution_job_id"):
         execution_runner.cancel(str(signed["cancel_execution_job_id"]))
+    if comfyui_runner and comfyui_result is not None:
+        comfyui_runner.acknowledge_result(str(comfyui_result.get("envelope",{}).get("job_id","")))
+    if comfyui_runner and signed.get("cancel_comfyui_job_id"):
+        comfyui_runner.cancel(str(signed["cancel_comfyui_job_id"]))
+    comfyui_task = signed.get("comfyui_task")
+    if comfyui_runner and comfyui_task:
+        comfyui_runner.start(comfyui_task)
     execution_task = signed.get("execution_task")
     if execution_runner and execution_task:
         execution_runner.start(execution_task)
@@ -171,7 +189,8 @@ def _temporary_worker_key(state_path: Path, key: Ed25519PrivateKey) -> Path:
 
 def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25519PrivateKey,
                  cert: x509.Certificate, ca_cert: x509.Certificate, coordinator_cert: x509.Certificate,
-                 execution_runner: ExecutionRunner | None = None) -> bool:
+                 execution_runner: ExecutionRunner | None = None,
+                 comfyui_runner: ComfyUIRunner | None = None) -> bool:
     endpoint = _discover_lan(str(state["coordinator_id"]))
     if not endpoint:
         return False
@@ -222,6 +241,15 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 message["execution_result"] = execution_result
             if active_execution_job_id:
                 message["active_execution_job_id"] = active_execution_job_id
+            comfyui_result = comfyui_runner.peek_result() if comfyui_runner else None
+            active_comfyui_job_id = comfyui_runner.active_job_id if comfyui_runner else None
+            comfyui_progress = comfyui_runner.peek_progress() if comfyui_runner else None
+            if comfyui_result is not None:
+                message["comfyui_result"] = comfyui_result
+            if active_comfyui_job_id:
+                message["active_comfyui_job_id"] = active_comfyui_job_id
+            if comfyui_progress is not None:
+                message["comfyui_progress"] = comfyui_progress
             signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
             wire_payload = {
                 "timestamp": now, "nonce": nonce, "signature_b64": signature, "telemetry": telemetry,
@@ -232,6 +260,12 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 wire_payload["execution_result"] = execution_result
             if active_execution_job_id:
                 wire_payload["active_execution_job_id"] = active_execution_job_id
+            if comfyui_result is not None:
+                wire_payload["comfyui_result"] = comfyui_result
+            if active_comfyui_job_id:
+                wire_payload["active_comfyui_job_id"] = active_comfyui_job_id
+            if comfyui_progress is not None:
+                wire_payload["comfyui_progress"] = comfyui_progress
             writer.write(json.dumps(wire_payload, separators=(",", ":")).encode("utf-8") + b"\n")
             writer.flush()
             line = reader.readline(3 * 1024 * 1024 + 1)
@@ -252,6 +286,13 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
             if execution_runner and signed.get("cancel_execution_job_id"):
                 execution_runner.cancel(str(signed["cancel_execution_job_id"]))
+            if comfyui_runner and comfyui_result is not None:
+                comfyui_runner.acknowledge_result(str(comfyui_result.get("envelope",{}).get("job_id","")))
+            if comfyui_runner and signed.get("cancel_comfyui_job_id"):
+                comfyui_runner.cancel(str(signed["cancel_comfyui_job_id"]))
+            comfyui_task = signed.get("comfyui_task")
+            if comfyui_runner and comfyui_task:
+                comfyui_runner.start(comfyui_task)
             execution_task = signed.get("execution_task")
             if execution_runner and execution_task:
                 execution_runner.start(execution_task)
@@ -274,6 +315,9 @@ def run_agent(stop_event: threading.Event) -> None:
         node_id=str(state["node_id"]), coordinator_certificate=coordinator_cert,
         worker_key=key, state_dir=path,
     )
+    comfyui_runner = ComfyUIRunner(
+        node_id=str(state["node_id"]), coordinator_certificate=coordinator_cert, worker_key=key,
+    )
     logger.info("Node Agent started for node %s", state.get("node_id"))
     if state.get("status") != "approved":
         raise RuntimeError("This worker is not approved.")
@@ -294,7 +338,7 @@ def run_agent(stop_event: threading.Event) -> None:
     pending_file_result = None
     while not stop_event.is_set():
         try:
-            if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert, execution_runner):
+            if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert, execution_runner, comfyui_runner):
                 delay = 3.0
                 continue
         except Exception as exc:
@@ -302,7 +346,7 @@ def run_agent(stop_event: threading.Event) -> None:
         try:
             pending_file_result = _relay_heartbeat(
                 coordinator_url, state["node_id"], key, cert_pem, coordinator_cert,
-                path, pending_file_result, execution_runner,
+                path, pending_file_result, execution_runner, comfyui_runner,
             )
             delay = 10.0
             stop_event.wait(15.0)

@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: a8f55a58e5af928463c33b7e3cd7f8c0a555cc2625e03e766651380858f6440e
+    checksum: 83ec0f4cf8d273a89376a5d2a0774ac9f98645ac18f2e0b92a76c5549be2a77a
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -32,7 +32,7 @@ fileignoreconfig:
   - filename: node_agent/installer.py
     checksum: c08170820db12da499c2737737ba230eca01d577655fea92b7023d95f7f88ec9
   - filename: node_agent/agent.py
-    checksum: a89829b51a623d101c7765b9286f6875db70e75b36550bfcd6f9c7a0a1dd088b
+    checksum: 8b8d33943e025dfd715b42a399adc40b35a8429d8d448e31ada3d1d4d6ef7362
   - filename: AGENT-fleet-phase4a-telemetry.md
     checksum: a60b2d1962411079936e190f7fc3480e3f438387d2b42578abc3216498713d45
   - filename: node_agent/telemetry.py
@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: e998e08ccab63276a879d5ffd6ea62b73328a21b33518e42b000a529d72a0ae1
+    checksum: 342d185ee465762b48ff7b510d684264a0abc017128b2edb505165ef4f06b787
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -68,7 +68,7 @@ fileignoreconfig:
   - filename: node_agent/execution_dispatch.py
     checksum: c81f60515f1e7a82234409b18e342deb60122b7479d2dfe0592887a0326fdab6
   - filename: node_agent/agent.py
-    checksum: a89829b51a623d101c7765b9286f6875db70e75b36550bfcd6f9c7a0a1dd088b
+    checksum: 8b8d33943e025dfd715b42a399adc40b35a8429d8d448e31ada3d1d4d6ef7362
   - filename: tests/test_fleet_transport.py
     checksum: ba10045996eff0ef4bb49ad7bca58ebcafd93fe148df4d1b65ef68480dd61d9f
   - filename: node_agent/appcontainer_runtime.py
@@ -77,3 +77,11 @@ fileignoreconfig:
     checksum: 7bc9db029efadac821ea69c42ce1e68b49231f6362f2bc472c4dad85d700e2a0
   - filename: src/remote_builder_mcp/fleet_execution.py
     checksum: 672b04719a014a1c7d134893a9e537b3db8673299364b7fac52668dadc5ec579
+  - filename: docs/PHASE_4D_COMFYUI_IMPLEMENTATION_2026-12-31.md
+    checksum: 67ff93746cf0e53dcca78054d8d3e1bb078de6c06b07f82368672a7783afad37
+  - filename: node_agent/comfyui_dispatch.py
+    checksum: f014d9bc3558d6b2e979894e0cde87510a5f3110d8279db13ed787cb18eef3a5
+  - filename: tests/test_fleet_comfyui.py
+    checksum: 7c07939b6678b5503a2cab8f4ec97b377578344527e8540765fa1ae158f6955d
+  - filename: src/remote_builder_mcp/fleet_comfyui.py
+    checksum: dfad2f1c96a767af26cb46a13e312f9fbde5c04be0b683ac003605d3829e081e

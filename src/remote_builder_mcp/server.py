@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet, fleet_execution, fleet_file_ops, fleet_security, fleet_transport, gpu_scheduler
+from . import fleet, fleet_comfyui, fleet_execution, fleet_file_ops, fleet_security, fleet_transport, gpu_scheduler
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1750,6 +1750,67 @@ def revoke_remote_execution(grant_id: str, session_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def register_comfyui_workflow_template(
+    name: str, workflow: dict[str, Any], bindings: dict[str, Any],
+    approval_id: str, session_id: str,
+) -> dict[str, Any]:
+    """Register a reviewed ComfyUI API workflow using only the built-in safe node allowlist and declared parameter bindings."""
+    result = fleet_comfyui.register_template(
+        DB_PATH, session_id=session_id, approval_id=approval_id,
+        name=name, workflow=workflow, bindings=bindings,
+    )
+    _audit_log("register_comfyui_workflow_template", "registered", result["template_id"],
+               approval_id=approval_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
+def list_comfyui_workflow_templates(session_id: str) -> list[dict[str, Any]]:
+    """List approved ComfyUI workflow templates owned by this MCP session."""
+    if not session_id.strip():
+        raise ValueError("session_id is required.")
+    return fleet_comfyui.list_templates(DB_PATH, session_id)
+
+
+@mcp.tool()
+def revoke_comfyui_workflow_template(template_id: str, session_id: str) -> dict[str, Any]:
+    """Revoke a workflow template and prevent queued workloads from dispatching."""
+    result = fleet_comfyui.revoke_template(DB_PATH, template_id, session_id)
+    _audit_log("revoke_comfyui_workflow_template", "revoked", template_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
+def submit_comfyui_workflow(
+    node_id: str, template_id: str, reservation_id: str, session_id: str,
+    parameters: dict[str, Any], timeout_seconds: int = 900, wait_seconds: int = 5,
+) -> dict[str, Any]:
+    """Queue a signed ComfyUI workflow on the reserved GPU node; only template-declared inputs can vary."""
+    job = fleet_comfyui.enqueue_job(
+        DB_PATH, node_id=node_id, template_id=template_id, session_id=session_id,
+        reservation_id=reservation_id, parameters=parameters, timeout_seconds=timeout_seconds,
+    )
+    _audit_log("submit_comfyui_workflow", "queued", job["job_id"], session_id=session_id,
+               detail=f"node_id={node_id} template_id={template_id} reservation_id={reservation_id}")
+    wait = max(0, min(int(wait_seconds), 90))
+    return fleet_comfyui.wait_for_job(DB_PATH, job["job_id"], session_id, wait) if wait else job
+
+
+@mcp.tool()
+def get_comfyui_job(job_id: str, session_id: str) -> dict[str, Any]:
+    """Get ComfyUI job status, signed progress and bounded image artifacts for this MCP session."""
+    return fleet_comfyui.get_job(DB_PATH, job_id, session_id)
+
+
+@mcp.tool()
+def cancel_comfyui_job(job_id: str, session_id: str) -> dict[str, Any]:
+    """Cancel a queued or running ComfyUI job on its explicitly targeted GPU worker."""
+    result = fleet_comfyui.cancel_job(DB_PATH, job_id, session_id)
+    _audit_log("cancel_comfyui_job", result["status"], job_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
 def session_info() -> dict[str, Any]:
     schema_info = _schema_state_payload(SITE_URL or f"http://{HOST}:{PORT}")
     return {
@@ -2309,9 +2370,12 @@ def main() -> None:
                 file_result=payload.get("file_result"),
                 execution_result=payload.get("execution_result"),
                 active_execution_job_id=payload.get("active_execution_job_id"),
+                comfyui_result=payload.get("comfyui_result"),
+                active_comfyui_job_id=payload.get("active_comfyui_job_id"),
+                comfyui_progress=payload.get("comfyui_progress"),
             )
             return JSONResponse(result)
-        except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError, fleet_execution.RemoteExecutionError) as exc:
+        except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError, fleet_execution.RemoteExecutionError, fleet_comfyui.ComfyUIError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return JSONResponse({"error": f"Invalid heartbeat: {exc}"}, status_code=400)
