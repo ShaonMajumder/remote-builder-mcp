@@ -4,8 +4,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from node_agent import installer
+from node_agent import installer, enroll
 
 
 class NodeIdentityLifecycleTests(unittest.TestCase):
@@ -49,6 +50,31 @@ class NodeIdentityLifecycleTests(unittest.TestCase):
             (state / "worker-certificate.pem").write_text("certificate", encoding="ascii")
             installer._remove_agent_state(state)
             self.assertFalse(state.exists())
+
+    def test_corrupt_dpapi_key_fails_closed_and_preserves_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            key_path = state / "device-key.dpapi"
+            node_id_path = state / "node-id.txt"
+            protected_blob = b"original-protected-key"
+            key_path.write_bytes(protected_blob)
+            node_id_path.write_text("existing-node-id", encoding="ascii")
+            with patch.object(enroll, "_dpapi", side_effect=OSError("DPAPI access denied")):
+                with self.assertRaisesRegex(enroll.EnrollmentError, "key was left untouched"):
+                    enroll._load_device_key(state)
+            self.assertEqual(key_path.read_bytes(), protected_blob)
+            self.assertEqual(node_id_path.read_text(encoding="ascii"), "existing-node-id")
+            self.assertFalse((state / "device-key.tmp").exists())
+
+    def test_invalid_unprotected_key_length_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            key_path = state / "device-key.dpapi"
+            key_path.write_bytes(b"protected")
+            with patch.object(enroll, "_dpapi", return_value=b"too-short"):
+                with self.assertRaisesRegex(enroll.EnrollmentError, "key was left untouched"):
+                    enroll._load_device_key(state)
+            self.assertEqual(key_path.read_bytes(), b"protected")
 
 
 if __name__ == "__main__":

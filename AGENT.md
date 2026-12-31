@@ -106,6 +106,29 @@ Continue Phase 4D after GPU-node selection and VRAM reservations: implement appr
 - Committed as `bf008aa` (`feat(fleet): add signed ComfyUI workflow dispatch`).
 - Not pushed; do not push unless explicitly requested.
 
+## 2026-12-31 — Fail-closed handling for damaged worker DPAPI identity
+
+### Request
+Continue Phase 5 identity lifecycle work from `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` and keep the architecture status accurate.
+
+### Changes
+- Hardened `node_agent.enroll._load_device_key`: if an existing DPAPI-protected device key cannot be decrypted, or does not contain a valid 32-byte Ed25519 private key, enrollment now raises a clear `EnrollmentError` instead of silently creating/replacing a key.
+- Preserves the original `device-key.dpapi` blob and existing node ID. New-key creation is only performed when no existing key file is present; temporary protected-key files are cleaned up on failure.
+- The error directs the operator to restore the original Windows profile/DPAPI context or have the main-PC operator revoke the worker and use the existing approved fresh-pairing flow. This is fail-closed detection, not automated identity repair.
+- Added regression tests for DPAPI decryption failure, invalid unprotected key length and preservation of the original identity files.
+- Updated `node_agent/README.md` and `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; device-key/Node-CA rotation and dashboard-guided recovery remain explicitly pending.
+
+### Verification
+- Focused identity lifecycle tests: **5 passed**.
+- Full unittest discovery: **94 passed, 1 skipped** (symlink creation unavailable).
+- Python compilation passed for `node_agent/enroll.py` and `tests/test_node_identity_lifecycle.py`.
+- `git diff --check` passed. Talisman pre-commit scan and commit checks are pending.
+
+### Remaining Phase 5 / Phase 6 work
+- Implement coordinated device-key rotation with old-key proof, pending-key certificate staging and promotion only after new-key proof.
+- Implement dashboard-guided recovery when DPAPI key material is unavailable; retain explicit main-PC authorization and never silently re-enroll.
+- Node CA rotation, dashboard diagnostics/support bundle, physical multi-PC acceptance, production Authenticode signing and independent security review remain pending.
+
 ## 2026-12-31 — Multi-node fleet Phase 5 worker revocation cascade
 
 ### Request

@@ -128,13 +128,33 @@ def _state_dir() -> Path:
 def _load_device_key(state_dir: Path) -> Ed25519PrivateKey:
     path = state_dir / "device-key.dpapi"
     if path.exists():
-        return Ed25519PrivateKey.from_private_bytes(_dpapi(path.read_bytes(), False))
+        # Never silently replace an unreadable enrolled key. Doing so would
+        # create a different device identity while reusing the old node ID,
+        # and could turn local corruption into an unsafe implicit re-enrollment.
+        try:
+            raw = _dpapi(path.read_bytes(), False)
+            if len(raw) != 32:
+                raise ValueError("protected Ed25519 key has an invalid length")
+            return Ed25519PrivateKey.from_private_bytes(raw)
+        except Exception as exc:
+            raise EnrollmentError(
+                "The existing protected worker identity key cannot be opened. "
+                "The key was left untouched and no replacement identity was generated. "
+                "Do not delete device-key.dpapi or node-id.txt. Ask the main-PC "
+                "operator to revoke this worker and use the approved fresh-pairing "
+                "flow, or restore the original Windows profile/DPAPI context. "
+                f"Underlying error: {type(exc).__name__}"
+            ) from exc
     key = Ed25519PrivateKey.generate()
     tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(_dpapi(key.private_bytes(
-        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
-    ), True))
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(_dpapi(key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        ), True))
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return key
 
 
