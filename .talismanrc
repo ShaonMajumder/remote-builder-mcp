@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 4a2f87ea665188ad7bcd1dde6be3cd492314a7b11d0366dd72b4490f76ef9924
+    checksum: 6ae5701b96bd946929dc6c1bf3e145a63f8dcc025d2063f64bd5f8339e38d645
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -96,7 +96,7 @@ fileignoreconfig:
   - filename: tests/test_fleet_updates.py
     checksum: d4e80a1727964a4287014557aa18020701ce35014e6014a0ad1013399f247cbe
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 4a2f87ea665188ad7bcd1dde6be3cd492314a7b11d0366dd72b4490f76ef9924
+    checksum: 6ae5701b96bd946929dc6c1bf3e145a63f8dcc025d2063f64bd5f8339e38d645
   - filename: node_agent/update_manager.py
     checksum: 3859ccd0589a25e6c99b62567590b6ce6d249b71c0f3ec803a576b5a9a359afe
   - filename: node_agent/README.md

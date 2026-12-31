@@ -761,11 +761,17 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - `scripts/build-fleet-agent.ps1 -Version 1.2.3` builds the service and installer, bundles the updater helper into the installer, and emits `dist/RobistNodeAgent-1.2.3-update.zip` plus its SHA-256 and size in `dist/build-info.json`. The ZIP contains only the agent executable. Host the ZIP over HTTPS and publish its metadata through the MCP tool.
 - Automated tests cover manifest signing/verification, target restrictions, monotonic versioning, failed-release suppression, package hash/size validation, archive contents, staging and updater launch. The PowerShell updater parses successfully, and the Windows development build completed.
 
+**Implemented — revoked-identity re-pair and local uninstall cleanup**
+- After the agent verifies a coordinator-signed drain command, it persists `status=revoked` locally. On the next installer run, `_prepare_fresh_pairing` detects that state in either LocalAppData or ProgramData and retires both old agent-state directories before enrollment proceeds.
+- Fresh enrollment generates a new device key and node ID, uses a new one-time invitation, and remains pending until the main PC approves it. The old coordinator node remains revoked; its audit history is retained.
+- Local uninstall stops/removes the Windows service, removes the Program Files application directory, and deletes both LocalAppData and ProgramData `Robist/NodeAgent` state directories, including DPAPI-protected key blobs and worker certificates. This is application-level file cleanup, not forensic media sanitization, and it does not itself revoke the coordinator node; revoke centrally first.
+- Automated lifecycle tests cover revoked-state cleanup, preservation of approved identities and removal of application state.
+
 **Verification and release boundary**
-- Full unittest discovery: **78 passed, 1 skipped** (symlink creation unavailable).
+- Final full unittest discovery: **81 passed, 1 skipped** (symlink creation unavailable); focused lifecycle/drain/update tests: **12 passed**.
 - Python compilation passed for the modified coordinator and worker modules.
-- PowerShell updater syntax validation passed. PyInstaller produced the agent, setup installer and update ZIP; the current build is explicitly an **unsigned development build** because no organization Authenticode certificate is configured.
-- The actual service stop/replace/restart/health-failure rollback has not been exercised on a separately installed physical worker. Treat live update/rollback, three-PC LAN/relay behavior, production Authenticode signing and independent security review as release gates.
+- PowerShell updater syntax validation passed. PyInstaller produced the agent, setup installer and versioned update ZIP; the ZIP contains exactly `RobistNodeAgent.exe`, its PE header and SHA-256/size metadata were verified. The current build is explicitly an **unsigned development build** because no organization Authenticode certificate is configured.
+- The actual service stop/replace/restart/health-failure rollback and uninstall/re-pair have not been exercised on a separately installed physical worker. Treat live update/rollback, fresh re-pair/uninstall, three-PC LAN/relay behavior, production Authenticode signing and independent security review as release gates.
 
 **Still required**
 - Certificate renewal/rotation and a dashboard-guided re-pair workflow for non-revoked but damaged/expired identities.
