@@ -168,3 +168,34 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 - Follow-up architecture status/acceptance correction committed as `14aab21` (`docs(fleet): align Phase 5 status and acceptance gates`).
 - Remote-vs-local uninstall status clarification committed as `9ee9768` (`docs(fleet): clarify local and remote uninstall status`).
 - Not pushed; do not push unless explicitly requested.
+
+## 2026-12-31 — Phase 5 coordinator-authorized remote uninstall
+
+### Request
+Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the next incomplete Phase 5 milestone and update the architecture document.
+
+### Changes
+- Added MCP tool `uninstall_fleet_node(node_id, confirmation)`; it requires exact `UNINSTALL`, revokes the worker and its credentials/grants/jobs/reservations first, then queues a durable remote-uninstall request.
+- Added `fleet_node_control_requests` to persist the remote-uninstall request. Each authenticated heartbeat re-offers a coordinator-signed `remote_uninstall` command bound to the node ID and current heartbeat nonce, so a lost response can be retried. The LAN and HTTPS-relay paths share the same signed acknowledgement.
+- Worker validates the coordinator-signed command, cancels active AppContainer/ComfyUI work, persists revoked state, stages the cleanup helper outside the application directory and exits.
+- Added `node_agent/remote_uninstall.ps1`: disables SCM recovery, stops/deletes the Windows service, waits for the worker process to exit, and removes Program Files, ProgramData and per-user LocalAppData agent state. Coordinator audit history remains on the main PC.
+- Bundled the helper in `RobistNodeSetup.exe` and installs it alongside the worker. Offline workers remain revoked and receive the command only after reconnecting; remote uninstall cannot reach a disconnected PC. The coordinator tracks command sends, not confirmed cleanup completion, because the worker has no credential after identity deletion.
+- Added `tests/test_remote_uninstall.py` for command queueing/signature delivery, worker-side validation, cancellation, helper staging and invalid target rejection.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, `node_agent/README.md`, and added `docs/PHASE_5_REMOTE_UNINSTALL_2026-12-31.md`.
+
+### Verification
+- Focused remote-uninstall tests: **5 passed**; fleet-security/drain regressions passed in full discovery.
+- Full unittest discovery: **86 passed, 1 skipped** (symlink creation unavailable).
+- Python compilation passed.
+- PowerShell parser validation passed for `remote_uninstall.ps1` and `build-fleet-agent.ps1`.
+- PyInstaller built `RobistNodeAgent.exe`, `RobistNodeSetup.exe`, and versioned update package. Setup archive inspection confirmed `remote_uninstall.ps1` is embedded.
+- Build remains unsigned because no organization Authenticode certificate is configured. Physical execution of the cleanup helper and SCM teardown on a separately installed secondary PC remain unverified.
+
+### Remaining Phase 5 / Phase 6 work
+- Certificate renewal/rotation and dashboard-guided recovery for non-revoked damaged/expired identities.
+- Dashboard update progress/logs, diagnostics and a secret-scrubbed support bundle.
+- Physical remote uninstall, live update rollback, LAN/relay and multi-PC acceptance.
+- Production Authenticode signing and independent security/resilience review.
+
+### Commit
+- Pending final review and commit. Do not push unless explicitly requested.

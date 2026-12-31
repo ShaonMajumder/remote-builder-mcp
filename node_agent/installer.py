@@ -156,6 +156,11 @@ def install() -> int:
     if updater_source is None:
         raise RuntimeError("apply_update.ps1 is missing from the installer bundle.")
     shutil.copy2(updater_source, root / "apply_update.ps1")
+    uninstall_candidates = [bundle_root / "remote_uninstall.ps1", Path(__file__).resolve().with_name("remote_uninstall.ps1")]
+    uninstall_source = next((candidate for candidate in uninstall_candidates if candidate.is_file()), None)
+    if uninstall_source is None:
+        raise RuntimeError("remote_uninstall.ps1 is missing from the installer bundle.")
+    shutil.copy2(uninstall_source, root / "remote_uninstall.ps1")
     state = _migrate_state()
     version_file = state / "agent-version.txt"
     if not version_file.exists():

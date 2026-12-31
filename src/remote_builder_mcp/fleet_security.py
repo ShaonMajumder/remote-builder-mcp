@@ -189,6 +189,14 @@ def ensure_security_schema(db_path: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_fleet_heartbeat_nonce_seen
                 ON fleet_heartbeat_nonces(seen_at);
+            CREATE TABLE IF NOT EXISTS fleet_node_control_requests (
+                node_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL UNIQUE,
+                command_type TEXT NOT NULL,
+                issued_at INTEGER NOT NULL,
+                last_sent_at INTEGER,
+                FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
+            );
             """
         )
         invite_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_pairing_invitations)")}
@@ -646,6 +654,31 @@ def revoke_node(db_path: Path, node_id: str) -> dict[str, Any]:
     }
 
 
+def request_remote_uninstall(db_path: Path, node_id: str) -> dict[str, Any]:
+    """Revoke a worker and queue a signed uninstall command for its next heartbeat."""
+    ensure_security_schema(db_path)
+    result = revoke_node(db_path, node_id)
+    request_id = str(uuid.uuid4())
+    now = int(time.time())
+    with _db(db_path) as conn:
+        conn.execute(
+            """INSERT INTO fleet_node_control_requests
+               (node_id,request_id,command_type,issued_at,last_sent_at)
+               VALUES(?,?, 'remote_uninstall', ?, NULL)""",
+            (result["node_id"], request_id, now),
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, result["node_id"], "remote_uninstall_requested", f"request_id={request_id}"),
+        )
+    return {
+        **result,
+        "control_command": "remote_uninstall",
+        "request_id": request_id,
+        "delivery": "pending_worker_heartbeat",
+    }
+
+
 def list_invitations(db_path: Path) -> list[dict[str, Any]]:
     ensure_security_schema(db_path)
     with _db(db_path) as conn:
@@ -901,11 +934,18 @@ def verify_worker_heartbeat(
         # receive a coordinator-signed drain command. Never accept its results,
         # update its online state, or dispatch more work on this path.
         if node["status"] == "revoked" or node["revoked_at"] is not None or node["credential_revoked"] is not None:
+            pending_control = conn.execute(
+                """SELECT request_id,command_type FROM fleet_node_control_requests
+                   WHERE node_id=?""",
+                (node_id,),
+            ).fetchone()
+            command_type = str(pending_control["command_type"]) if pending_control else "drain"
             control_command = {
-                "type": "drain",
-                "reason": "worker_revoked",
+                "type": command_type,
+                "reason": "coordinator_authorized_uninstall" if command_type == "remote_uninstall" else "worker_revoked",
                 "node_id": node_id,
                 "command_id": nonce,
+                "request_id": str(pending_control["request_id"]) if pending_control else "",
                 "issued_at": now,
             }
             signed_response = {
@@ -920,10 +960,16 @@ def verify_worker_heartbeat(
                 "execution_task": None,
                 "comfyui_task": None,
             }
+            event = "worker_remote_uninstall_command_sent" if command_type == "remote_uninstall" else "worker_revocation_drain_delivered"
             conn.execute(
                 "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
-                (now, node_id, "worker_revocation_drain_delivered", f"command_id={nonce}"),
+                (now, node_id, event, f"command_id={nonce};request_id={control_command['request_id']}"),
             )
+            if pending_control:
+                conn.execute(
+                    "UPDATE fleet_node_control_requests SET last_sent_at=? WHERE node_id=?",
+                    (now, node_id),
+                )
             response_signature = identity["identity_key"].sign(_canonical(signed_response))
             return {
                 "signed_response": signed_response,

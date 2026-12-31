@@ -6,8 +6,10 @@ import json
 import logging
 import os
 import random
+import shutil
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import urllib.request
@@ -48,6 +50,30 @@ class WorkerUpdateStarted(RuntimeError):
     """Raised after a verified update has been staged and its updater helper launched."""
 
 
+class WorkerRemoteUninstallStarted(WorkerRevokedError):
+    """Raised after a signed remote-uninstall command has launched the cleanup helper."""
+
+
+def _launch_remote_uninstall(command: dict, state_path: Path) -> None:
+    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Robist" / "NodeAgent"
+    helper = root / "remote_uninstall.ps1"
+    if not helper.is_file():
+        raise WorkerRevokedError("Worker is revoked, but the remote uninstall helper is missing; local cleanup is required.")
+    request_id = str(command.get("request_id", ""))
+    if not request_id or len(request_id) > 64 or any(ch not in "0123456789abcdef-" for ch in request_id.lower()):
+        raise RuntimeError("Signed remote-uninstall request identifier is malformed.")
+    pending = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "Robist" / f"remote-uninstall-{request_id}.ps1"
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(helper, pending)
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(pending), "-AgentPid", str(os.getpid()), "-RequestId", request_id],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, creationflags=creationflags,
+    )
+
+
 def _accept_revocation_command(
     signed: dict, node_id: str, nonce: str,
     execution_runner: ExecutionRunner | None,
@@ -55,9 +81,11 @@ def _accept_revocation_command(
     state_path: Path,
 ) -> None:
     command = signed.get("control_command")
+    command_type = command.get("type") if isinstance(command, dict) else None
+    expected_reason = "coordinator_authorized_uninstall" if command_type == "remote_uninstall" else "worker_revoked"
     if (signed.get("status") != "revoked" or not isinstance(command, dict)
-            or command.get("type") != "drain"
-            or command.get("reason") != "worker_revoked"
+            or command_type not in ("drain", "remote_uninstall")
+            or command.get("reason") != expected_reason
             or command.get("node_id") != node_id
             or command.get("command_id") != nonce
             or abs(int(command.get("issued_at", 0)) - int(time.time())) > 60):
@@ -78,6 +106,8 @@ def _accept_revocation_command(
         state["status"] = "revoked"
         state["revoked_at"] = int(command["issued_at"])
         state["revocation_command_id"] = nonce
+        if command_type == "remote_uninstall":
+            state["remote_uninstall_request_id"] = str(command.get("request_id", ""))
         temporary = state_file.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
         os.replace(temporary, state_file)
@@ -85,6 +115,9 @@ def _accept_revocation_command(
         raise
     except Exception as exc:
         raise RuntimeError("Could not persist the coordinator-signed worker revocation state.") from exc
+    if command_type == "remote_uninstall":
+        _launch_remote_uninstall(command, state_path)
+        raise WorkerRemoteUninstallStarted("Coordinator-authorized remote uninstall helper started; the agent will exit.")
     raise WorkerRevokedError("This worker has been revoked by its coordinator; active work was asked to stop.")
 
 

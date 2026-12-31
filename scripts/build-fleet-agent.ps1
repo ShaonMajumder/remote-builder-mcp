@@ -12,7 +12,7 @@ if (-not (Test-Path $Python)) { throw "Project virtualenv missing: $Python" }
 if ($LASTEXITCODE -ne 0) { throw "RobistNodeAgent build failed." }
 $AgentExe = Join-Path $Root "dist\RobistNodeAgent.exe"
 if (-not (Test-Path $AgentExe)) { throw "Agent executable was not produced." }
-& $Python -m PyInstaller --noconfirm --clean --onefile --noconsole --name RobistNodeSetup --paths $Root --hidden-import tkinter --hidden-import tkinter.filedialog --hidden-import tkinter.simpledialog --hidden-import tkinter.messagebox --add-binary "$AgentExe;." --add-data "$Root\node_agent\apply_update.ps1;." node_agent\installer.py
+& $Python -m PyInstaller --noconfirm --clean --onefile --noconsole --name RobistNodeSetup --paths $Root --hidden-import tkinter --hidden-import tkinter.filedialog --hidden-import tkinter.simpledialog --hidden-import tkinter.messagebox --add-binary "$AgentExe;." --add-data "$Root\node_agent\apply_update.ps1;." --add-data "$Root\node_agent\remote_uninstall.ps1;." node_agent\installer.py
 if ($LASTEXITCODE -ne 0) { throw "RobistNodeSetup build failed." }
 $SetupExe = Join-Path $Root "dist\RobistNodeSetup.exe"
 $Authenticode = "unsigned-development-build"

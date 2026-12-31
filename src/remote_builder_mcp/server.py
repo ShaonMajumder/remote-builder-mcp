@@ -1459,6 +1459,23 @@ def revoke_fleet_node(node_id: str, confirmation: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def uninstall_fleet_node(node_id: str, confirmation: str) -> dict[str, Any]:
+    """Revoke a worker and command it to uninstall on its next authenticated heartbeat.
+
+    This permanently revokes the node before delivery. Set confirmation to the exact
+    string UNINSTALL. Offline workers remain revoked and receive the command when they reconnect.
+    """
+    if confirmation != "UNINSTALL":
+        raise ValueError("Remote uninstall requires confirmation='UNINSTALL'.")
+    result = fleet_security.request_remote_uninstall(DB_PATH, node_id)
+    _audit_log(
+        "uninstall_fleet_node", "queued", node_id,
+        detail=f"request_id={result['request_id']};delivery={result['delivery']}",
+    )
+    return result
+
+
+@mcp.tool()
 def publish_fleet_agent_update(
     version: str,
     package_url: str,
