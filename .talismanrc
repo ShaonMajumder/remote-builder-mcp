@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: 289d730890d1529d20d6742e38be947db19c459a13f6d0078c9e581272f5c22f
+    checksum: 37069288c8be33e593ce832e24f9c13abd95e5b3b7a8f6ee27379d06d8c4ff44
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -104,9 +104,9 @@ fileignoreconfig:
   - filename: tests/test_fleet_security.py
     checksum: 92a01d28770355a9bb8b595535f881c4e0b6a0ea63edb855124c80a52138550b
   - filename: AGENT.md
-    checksum: 289d730890d1529d20d6742e38be947db19c459a13f6d0078c9e581272f5c22f
+    checksum: 37069288c8be33e593ce832e24f9c13abd95e5b3b7a8f6ee27379d06d8c4ff44
   - filename: docs/PHASE_5_REMOTE_UNINSTALL_2026-12-31.md
-    checksum: 42f5a1edf23ef954c82966a6b4b39b939579f72b51fdc8c92b2f83473cd118ad
+    checksum: 271beaaed3a75a46390a3c8b87c052a3a1d9f59a846feecc9972377586cb1b3b
   - filename: node_agent/remote_uninstall.ps1
     checksum: 2a83f2381e6a7dba050aba93036063b76c568da136e449da9329676fd90a4298
   - filename: scripts/build-fleet-agent.ps1

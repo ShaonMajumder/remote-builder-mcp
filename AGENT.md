@@ -199,4 +199,5 @@ Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the nex
 
 ### Commit
 - Committed as `3e8e8f5` (`feat(fleet): add coordinator-authorized remote uninstall`).
+- Follow-up ACL hardening committed as `4d5a42e` (`fix(fleet): protect remote uninstall helper staging`).
 - Not pushed; do not push unless explicitly requested.
