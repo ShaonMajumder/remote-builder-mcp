@@ -105,3 +105,30 @@ Continue Phase 4D after GPU-node selection and VRAM reservations: implement appr
 ### Commit
 - Committed as `bf008aa` (`feat(fleet): add signed ComfyUI workflow dispatch`).
 - Not pushed; do not push unless explicitly requested.
+
+## 2026-12-31 — Multi-node fleet Phase 5 worker revocation cascade
+
+### Request
+Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resume unfinished work and update the architecture document after implementation.
+
+### Changes
+- Implemented transactional worker revocation in `fleet_security.revoke_node`: revoke node trust/status and client credentials; revoke remote workspace and execution grants; cancel coordinator-tracked file, execution and ComfyUI jobs; release all active GPU reservations for the worker; record cancellation/release counts in the audit event.
+- Added MCP action `revoke_fleet_node`, requiring exact destructive confirmation `REVOKE`; the main coordinator cannot be revoked and repeat revocation is rejected.
+- Added `tests/test_fleet_node_revocation.py` for cascade behavior, main-node protection and repeat-revoke handling.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` to correct stale Phase 4D status and accurately mark Phase 5 partial. Documented the revocation behavior and the limitation that an already-running worker process/ComfyUI prompt is not yet stopped by an authenticated remote drain command.
+- Updated the architecture's uninstall description: the current installer removes the service and Program Files app directory but does not yet securely clean ProgramData identity material.
+- Added `docs/PHASE_5_NODE_REVOCATION_2026-12-31.md` as the increment-specific implementation and verification report.
+
+### Verification
+- Python compilation passed for modified coordinator files and the new test.
+- Focused revocation tests: 3 passed.
+- Full unittest discovery: 68 passed, 1 skipped (symlink creation unavailable).
+- MCP registration check: 49 tools, including `revoke_fleet_node`.
+
+### Remaining Phase 5 / Phase 6 work
+- Signed update manifests/packages, staged rollout, active-job drain, atomic installation, health check and rollback.
+- Signed remote revocation/drain delivery to terminate active work, secure re-pair/certificate renewal, and ProgramData credential cleanup.
+- Dashboard diagnostics/support bundles, physical multi-PC acceptance and full security/resilience acceptance.
+
+### Commit
+- Pending final review and commit. Do not push unless explicitly requested.

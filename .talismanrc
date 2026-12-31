@@ -6,11 +6,11 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 83ec0f4cf8d273a89376a5d2a0774ac9f98645ac18f2e0b92a76c5549be2a77a
+    checksum: 84cf9f80830bc2b13e5c7a7bc2b6f67f9c9659d8258762e710e5c136a5702a89
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
-    checksum: 158f39ec4aa0510f9486862dfd66f94430f13fc06d9ecf24685ae8d71fb6e855
+    checksum: e5f30cf3380755e0f376eac2c278b774dd5b631367f5c024609eb6a73d553c3f
   - filename: AGENT-fleet-phase2-enrollment.md
     checksum: 9eeb9312471a69dd674941675135546893e7d759d261ffd34d839d390835c84f
   - filename: tests/test_fleet_security.py
@@ -18,7 +18,7 @@ fileignoreconfig:
   - filename: node_agent/enroll.py
     checksum: a28173149ef611193110e1bbc0324e430a877007ac537404ce908435a6e8c655
   - filename: src/remote_builder_mcp/fleet_security.py
-    checksum: d3ccf707b1f8113e7d7ccb365664cfccf21a3c5a59dff11c7e232a0e27945ae3
+    checksum: 9c379cd550a6557bddb94cf41df1c7703289adeacc5d4624972f0e7c24528cee
   - filename: node_agent/README.md
     checksum: 495f29e33a55d41721a4dfa82deb4113b943edbb432332d7b016b1d65c91a4b3
   - filename: FLEET_IMPLEMENTATION_STATUS.md
@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: a9dd56c607e0fe64e51d691198b27575036337e7f8d396ca57b481fc49bbd02f
+    checksum: 1b0360ba4ed0c2e9a27b6f55d4e896348e1df8d9fe9836b6cde7ecf7f0be6975
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -85,3 +85,7 @@ fileignoreconfig:
     checksum: 7c07939b6678b5503a2cab8f4ec97b377578344527e8540765fa1ae158f6955d
   - filename: src/remote_builder_mcp/fleet_comfyui.py
     checksum: dfad2f1c96a767af26cb46a13e312f9fbde5c04be0b683ac003605d3829e081e
+  - filename: tests/test_fleet_node_revocation.py
+    checksum: 6e47998c379ed382cb3ac67ebe5c0c1a6f9f61ac797c8073dc3e685d710514ec
+  - filename: docs/PHASE_5_NODE_REVOCATION_2026-12-31.md
+    checksum: 506633fc9523f30f84743c3b57055303881b3c5b72ecd75be3422862e574bf87

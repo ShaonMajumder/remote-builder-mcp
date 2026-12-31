@@ -1437,6 +1437,28 @@ def get_node_info(node_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def revoke_fleet_node(node_id: str, confirmation: str) -> dict[str, Any]:
+    """Permanently revoke a secondary worker and cancel its grants, queued jobs and GPU reservations.
+
+    Set confirmation to the exact string REVOKE to acknowledge this destructive action.
+    The main coordinator cannot be revoked.
+    """
+    if confirmation != "REVOKE":
+        raise ValueError("Node revocation requires confirmation='REVOKE'.")
+    result = fleet_security.revoke_node(DB_PATH, node_id)
+    _audit_log(
+        "revoke_fleet_node", "revoked", node_id,
+        detail=(
+            f"file_jobs={result['cancelled_file_jobs']};"
+            f"execution_jobs={result['cancelled_execution_jobs']};"
+            f"comfyui_jobs={result['cancelled_comfyui_jobs']};"
+            f"reservations={result['released_gpu_reservations']}"
+        ),
+    )
+    return result
+
+
+@mcp.tool()
 def get_fleet_telemetry(node_id: str = "") -> dict[str, Any]:
     """Read signed, coordinator-validated hardware and health telemetry for one node or the fleet."""
     fleet.ensure_local_node(DB_PATH, BASE_DIR)

@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 and Phase 4A–4C are implemented in code. Phase 4D is in progress: fresh-telemetry GPU selection and coordinator-owned, session-scoped VRAM reservations with TTL/release are implemented; approved ComfyUI templates, signed submit/progress/cancel, and bounded artifact retrieval remain pending. Phase 4C currently supports explicit, session-scoped, exact-executable remote jobs in a verified no-capability, low-integrity AppContainer with read-only workspace access, process-tree limits, bounded output and cancellation. Writable execution is deliberately disabled until isolated workspace writeback is implemented. Physical worker acceptance, production signing and independent security review remain pending. Phase 5 lifecycle updates and Phase 6 full security acceptance are not complete.
+**Status:** Phases 1–3 and Phase 4A–4D are implemented in code. Phase 5 is partially implemented: worker revocation now invalidates its certificate and grants, cancels coordinator-tracked jobs, and releases its GPU reservations; signed agent updates, staged rollout/rollback, secure re-pair, credential cleanup and diagnostics remain pending. Phase 6 security/resilience acceptance is pending. Physical LAN/relay and GPU-worker acceptance, production Authenticode signing and independent security review remain release gates. Writable remote execution remains disabled; Phase 4C is exact-executable, read-only AppContainer execution only.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -14,7 +14,7 @@ The repository already contains the Phase 1 main-node foundation:
 - Nodes tab in the existing Tkinter tray dashboard.
 - Existing `start.bat`, MCP endpoint, workspace approval checks and write lock remain the operating foundation.
 
-The main PC remains the only MCP endpoint and authorization control plane. Secondary agents provide authenticated connectivity, signed telemetry, explicitly granted file operations and controlled read-only executable jobs. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval, worker certificates, packaged service and installer. Phase 3 provides persistent authenticated LAN mTLS and signed HTTPS relay heartbeats. Phase 4A adds worker-signed hardware/health telemetry; Phase 4B adds coordinator-signed, workspace-confined file operations with worker-signed results; Phase 4C adds separate execution grants and no-capability AppContainer jobs. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. Unrestricted shell commands, writable remote execution and GPU job submission remain disabled.
+The main PC remains the only MCP endpoint and authorization control plane. Secondary agents provide authenticated connectivity, signed telemetry, explicitly granted file operations, controlled read-only executable jobs and constrained ComfyUI workloads. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval, worker certificates, packaged service and installer. Phase 3 provides persistent authenticated LAN mTLS and signed HTTPS relay heartbeats. Phase 4A adds worker-signed hardware/health telemetry; Phase 4B adds coordinator-signed, workspace-confined file operations with worker-signed results; Phase 4C adds separate execution grants and no-capability AppContainer jobs; Phase 4D adds fresh GPU scheduling, session-owned reservations and an allowlisted signed ComfyUI workflow lifecycle. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. Unrestricted shell commands and writable remote execution remain disabled.
 
 ### What remains
 
@@ -27,13 +27,13 @@ The main PC remains the only MCP endpoint and authorization control plane. Secon
 | Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
 | Phase 4B — Remote file operations | Implemented in code — physical LAN/relay acceptance pending |
 | Phase 4C — Controlled remote execution | Implemented in code — exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
-| Phase 4D — GPU workload orchestration | In progress — fresh-telemetry selection and atomic VRAM reservations implemented; ComfyUI job lifecycle and artifact retrieval pending |
-| Phase 5 — Updates, revocation and recovery | Pending |
+| Phase 4D — GPU workload orchestration | Implemented in code — physical GPU-worker/ComfyUI acceptance pending |
+| Phase 5 — Updates, revocation and recovery | Partial — worker revocation cascade and MCP action implemented; signed updates, rollback, secure re-pair and credential cleanup pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Current implementation increment:** Phase 4C controlled read-only execution is now implemented in code on top of Phase 4B. The main PC creates a separate session-scoped execution grant backed by a live workspace approval and an exact executable allowlist. It dispatches short-lived coordinator-signed jobs over LAN mTLS or the signed HTTPS relay; the worker verifies the envelope and executes only inside a per-job AppContainer with no capabilities, Low integrity, a read-only workspace ACL, private writable temp/profile directories, Job Object resource/process-tree limits, bounded stdout/stderr pipes and cancellation. Worker results are device-signed and replay-safe. Shell executables are denied. Writable workspace execution is intentionally rejected until a staged writeback design is implemented and tested. Physical worker validation remains a separate release gate.
+**Current implementation increment:** Phase 4D adds a constrained ComfyUI workflow lifecycle to the Phase 4A–4C fleet foundation. Approved templates use a fixed built-in node/input allowlist and explicit parameter bindings; jobs require a live session-owned GPU reservation and workspace approval. The coordinator signs node-bound task envelopes, verifies worker-signed progress/results, and enforces bounded image artifacts. The worker only calls its own loopback ComfyUI API. Phase 4C remains read-only AppContainer execution with exact executable allowlists; writable workspace execution is intentionally rejected. Physical worker and GPU validation remain release gates.
 
 ---
 
@@ -534,6 +534,8 @@ The user should not operate this state machine. It exists to make the service re
 
 ## 10. Updates and software lifecycle
 
+**Implementation status:** This section is the target design, not a claim that updates are implemented. There is currently no signed agent-update manifest/package pipeline, staged rollout, active-job drain, atomic replacement, post-update health check or rollback. The local installer has an uninstall entry point, but ProgramData identity cleanup and coordinated revocation are incomplete.
+
 The main dashboard is the single place to view fleet agent versions and rollout health.
 
 - Robist publishes signed, versioned installer and update artifacts.
@@ -544,7 +546,7 @@ The main dashboard is the single place to view fleet agent versions and rollout 
 - No update may replace trust roots, coordinator identities or CA keys without the separate authenticated key-rotation procedure.
 - Main PC updates continue to use the existing repository/startup workflow; this proposal does not require a new main-node service installer.
 
-Uninstall removes the agent service and local application files, then securely deletes local credentials where possible. The coordinator retains an audit record and revokes the node identity.
+Uninstall currently has a local installer entry point that stops/removes the service and deletes the Program Files application directory. It does not yet securely remove the machine-scope DPAPI identity under ProgramData or coordinate a server-side revoke; those steps must be completed before describing uninstall as full credential cleanup. Coordinator-side revocation is implemented separately and retains an audit record.
 
 ---
 
@@ -561,7 +563,7 @@ Candidate tools (exact schemas to be finalized during implementation):
 | `node_health_check` | Bounded health probe using fresh worker-signed telemetry | Read-only |
 | `get_fleet_telemetry` | Read the latest validated CPU, RAM, disk, GPU and process snapshot for one node or the fleet | Read-only |
 | `request_node_pairing` | Create/view an invitation | Admin-gated |
-| `revoke_node` | Revoke node identity/session | Admin-gated |
+| `revoke_fleet_node` | Permanently revoke a secondary worker, invalidate its grants, cancel coordinator-tracked jobs and release GPU reservations; requires `confirmation="REVOKE"` | Admin-gated |
 | `rename_node` | Change display nickname | Admin-gated |
 | `node_make_tree`, `node_search_files`, `node_read_file` | Remote file inspection | Workspace approval |
 | `node_write_file`, `node_apply_diff` | Remote file mutation | Write approval |
@@ -737,11 +739,21 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 - Enforce workspace approvals, per-node trust, reservation ownership, job expiry, cancellation and audit for every GPU workload.
 
-### Phase 5 -- Updates, removal and operational polish
-- Add signed agent updates, staged rollout, health checks and rollback.
-- Add revoke, re-pair, uninstall and credential cleanup.
-- Add dashboard logs, diagnostics and support bundle.
-- Validate the complete experience on the initial main/GPU/laptop fleet.
+### Phase 5 -- Updates, removal and operational polish (partial)
+
+**Implemented in this increment — worker revocation cascade**
+- Added the MCP action `revoke_fleet_node`; destructive revocation requires the exact confirmation string `REVOKE`. The main coordinator is never revocable.
+- Revocation is transactional at the coordinator database boundary: marks the worker revoked/untrusted/offline, revokes its registered client certificate, revokes its remote workspace and execution grants, cancels queued/dispatched file and execution jobs plus queued/dispatched/running ComfyUI jobs, and releases every active GPU reservation for that node.
+- Records a revocation event with cancellation and reservation counts. Repeated revocation is rejected rather than silently treated as a new action.
+- Automated tests cover grant/certificate/job/reservation cascade, main-node protection and repeat-revoke rejection.
+- Important limitation: this is coordinator-side revocation, not a remote kill switch. A worker already executing a local process or ComfyUI prompt may continue until its local operation ends or times out because the current heartbeat protocol does not yet deliver a signed revocation/drain command to an already-connected agent. The coordinator rejects subsequent heartbeats and all future tasks. Immediate remote termination must be implemented and tested before claiming complete revocation/recovery acceptance.
+
+**Still required**
+- Signed agent update manifests and package hashes, staged rollout, active-job draining, atomic install, post-update health check and rollback.
+- Secure re-pair and certificate renewal/rotation procedures.
+- Complete uninstall with service removal and secure ProgramData credential cleanup, coordinated with coordinator revocation.
+- Dashboard logs, diagnostics and a secret-scrubbed support bundle.
+- Physical acceptance across main PC, GPU PC and work laptop.
 
 ### Phase 6 -- Security and resilience release gate
 - Run all security acceptance tests in Section 7.7.
@@ -853,4 +865,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phases 1–4C read-only execution and Phase 4D GPU selection, reservations and the constrained ComfyUI workload lifecycle are implemented in code and covered by automated tests. Physical GPU-worker acceptance, real ComfyUI smoke tests and independent security review remain release gates. Writable remote execution, Phase 5 updates/recovery and Phase 6 full security acceptance are not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance and installed-service token validation remain release gates. Unrestricted shell execution remains prohibited.
+**Implementation boundary:** Phases 1–4D are implemented in code and covered by automated tests, but physical worker/GPU acceptance remains outstanding. Phase 5 is partial: coordinator-side worker revocation and its grant/job/reservation cascade are implemented; signed updates/rollback, secure re-pair, full credential cleanup, diagnostics and authenticated immediate-stop delivery to an active worker remain incomplete. Phase 6 security/resilience acceptance is not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Writable remote execution and unrestricted shell execution remain prohibited.

@@ -571,15 +571,78 @@ def reject_node(db_path: Path, node_id: str) -> dict[str, Any]:
 
 
 def revoke_node(db_path: Path, node_id: str) -> dict[str, Any]:
+    """Revoke a worker and atomically invalidate its grants, jobs and GPU reservations."""
+    # Import lazily to avoid module import cycles. Ensure every optional job table
+    # exists before the single revocation transaction begins.
+    from . import fleet_comfyui, fleet_execution, fleet_file_ops
+
+    ensure_security_schema(db_path)
+    fleet_file_ops.ensure_schema(db_path)
+    fleet_execution.ensure_schema(db_path)
+    fleet_comfyui.ensure_schema(db_path)
+
+    target = str(node_id or "").strip()
+    if not target or len(target) > 128:
+        raise FleetSecurityError("A valid worker node ID is required.")
+    now = int(time.time())
     with _db(db_path) as conn:
-        row = conn.execute("SELECT node_type FROM fleet_nodes WHERE node_id=?", (node_id,)).fetchone()
+        row = conn.execute(
+            "SELECT node_type,status,revoked_at FROM fleet_nodes WHERE node_id=?", (target,)
+        ).fetchone()
         if not row or row["node_type"] != "worker":
             raise FleetSecurityError("Unknown secondary worker; the main node cannot be revoked.")
-        now = int(time.time())
-        conn.execute("UPDATE fleet_nodes SET status='revoked',trusted=0,revoked_at=? WHERE node_id=?", (now, node_id))
-        conn.execute("UPDATE fleet_node_credentials SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL", (now, node_id))
-        conn.execute("INSERT INTO fleet_events(ts,node_id,event) VALUES(?,?,?)", (now, node_id, "node_revoked"))
-    return {"node_id": node_id, "status": "revoked", "trusted": False, "execution_allowed": False}
+        if row["revoked_at"] is not None or row["status"] == "revoked":
+            raise FleetSecurityError("Worker is already revoked.")
+
+        conn.execute(
+            "UPDATE fleet_nodes SET status='revoked',trusted=0,connection_path='',revoked_at=? WHERE node_id=?",
+            (now, target),
+        )
+        conn.execute(
+            "UPDATE fleet_node_credentials SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL",
+            (now, target),
+        )
+        conn.execute(
+            "UPDATE fleet_remote_workspace_grants SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL",
+            (now, target),
+        )
+        file_jobs = conn.execute(
+            """UPDATE fleet_remote_file_jobs
+               SET status='cancelled',completed_at=?,error='worker node revoked by coordinator'
+               WHERE node_id=? AND status IN ('queued','dispatched')""",
+            (now, target),
+        ).rowcount
+        conn.execute(
+            "UPDATE fleet_remote_execution_grants SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL",
+            (now, target),
+        )
+        execution_jobs = conn.execute(
+            """UPDATE fleet_remote_execution_jobs
+               SET status='cancelled',completed_at=?,error='worker node revoked by coordinator'
+               WHERE node_id=? AND status IN ('queued','dispatched','cancel_requested')""",
+            (now, target),
+        ).rowcount
+        comfyui_jobs = conn.execute(
+            """UPDATE fleet_comfyui_jobs
+               SET status='cancelled',completed_at=?,error='worker node revoked by coordinator'
+               WHERE node_id=? AND status IN ('queued','dispatched','running','cancel_requested')""",
+            (now, target),
+        ).rowcount
+        reservations = conn.execute(
+            """UPDATE fleet_gpu_reservations SET released_at=?
+               WHERE node_id=? AND released_at IS NULL""",
+            (now, target),
+        ).rowcount
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, target, "node_revoked",
+             f"file_jobs={file_jobs};execution_jobs={execution_jobs};comfyui_jobs={comfyui_jobs};reservations={reservations}"),
+        )
+    return {
+        "node_id": target, "status": "revoked", "trusted": False, "execution_allowed": False,
+        "cancelled_file_jobs": file_jobs, "cancelled_execution_jobs": execution_jobs,
+        "cancelled_comfyui_jobs": comfyui_jobs, "released_gpu_reservations": reservations,
+    }
 
 
 def list_invitations(db_path: Path) -> list[dict[str, Any]]:
