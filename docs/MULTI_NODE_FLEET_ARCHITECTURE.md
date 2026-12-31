@@ -1,6 +1,6 @@
-# Robist Remote Builder -- Multi-Node Fleet Architecture
+﻿# Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 and Phase 4A–4D are implemented in code. Phase 5 includes coordinator-signed worker drain, signed targeted agent update/rollback, revoked-node fresh-identity re-pair, local credential cleanup, coordinator-authorized remote uninstall, proactive worker certificate renewal and expired-certificate relay recovery. The Nodes dashboard now displays non-secret worker certificate lifecycle status (validity, days remaining and staged renewal). Enrollment fails closed on unreadable/malformed DPAPI device keys without overwriting them. Coordinated device-key/Node-CA rotation and dashboard-guided damaged-identity recovery remain pending. Physical acceptance and Phase 6 security/resilience acceptance remain pending. Physical LAN/relay and GPU-worker acceptance, production Authenticode signing and independent security review remain release gates. Writable remote execution remains disabled; Phase 4C is exact-executable, read-only AppContainer execution only.
+**Status:** Phases 1â€“3 and Phase 4Aâ€“4D are implemented in code. Phase 5 includes coordinator-signed worker drain, signed targeted agent update/rollback, revoked-node fresh-identity re-pair, local credential cleanup, coordinator-authorized remote uninstall, proactive worker certificate renewal/expired-certificate relay recovery, and dashboard certificate lifecycle visibility. Enrollment fails closed on unreadable/malformed DPAPI device keys without overwriting them. The next Phase 5 implementation is coordinated worker device-key rotation using old-key authorization, new-key proof, pending certificate staging and proof-based promotion; this protocol is not implemented yet. Node CA rollover, dashboard-guided damaged-identity recovery, update diagnostics/support bundle and physical acceptance also remain pending. Phase 6 security/resilience acceptance is pending. Physical LAN/relay and GPU-worker acceptance, production Authenticode signing and independent security review remain release gates. Writable remote execution remains disabled; Phase 4C is exact-executable, read-only AppContainer execution only.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -20,22 +20,22 @@ The main PC remains the only MCP endpoint and authorization control plane. Secon
 
 | Architecture phase | Status |
 |---|---|
-| Phase 0 — Architecture and security contract | Documented |
-| Phase 1 — Main-node foundation | Implemented |
-| Phase 2 — Coordinator identity, Node CA, installer and service | Implemented in code; production Authenticode signing and physical service acceptance pending |
-| Phase 3 — LAN discovery and authenticated relay | Implemented in code — mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
-| Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
-| Phase 4B — Remote file operations | Implemented in code — physical LAN/relay acceptance pending |
-| Phase 4C — Controlled remote execution | Implemented in code — exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
-| Phase 4D — GPU workload orchestration | Implemented in code — physical GPU-worker/ComfyUI acceptance pending |
-| Phase 5 — Updates, revocation and recovery | Partial — signed drain, signed update/rollback, revoked-node fresh-identity re-pair, local cleanup and coordinator-authorized remote uninstall implemented; worker certificate renewal/recovery implemented; corrupt DPAPI device-key handling now fails closed without overwriting identity material; device-key/Node-CA rotation and dashboard-guided recovery remain pending |
-| Phase 6 — Security acceptance tests | Pending |
+| Phase 0 â€” Architecture and security contract | Documented |
+| Phase 1 â€” Main-node foundation | Implemented |
+| Phase 2 â€” Coordinator identity, Node CA, installer and service | Implemented in code; production Authenticode signing and physical service acceptance pending |
+| Phase 3 â€” LAN discovery and authenticated relay | Implemented in code â€” mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
+| Phase 4A â€” Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
+| Phase 4B â€” Remote file operations | Implemented in code â€” physical LAN/relay acceptance pending |
+| Phase 4C â€” Controlled remote execution | Implemented in code â€” exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
+| Phase 4D â€” GPU workload orchestration | Implemented in code â€” physical GPU-worker/ComfyUI acceptance pending |
+| Phase 5 â€” Updates, revocation and recovery | Partial â€” signed drain/update/rollback, revoked-node re-pair, local cleanup, remote uninstall, worker certificate renewal/recovery and certificate lifecycle visibility implemented; coordinated device-key rotation, Node CA rollover, dashboard-guided damaged-identity recovery and update diagnostics/support bundle remain pending |
+| Phase 6 â€” Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Current implementation increment:** Phase 4D adds a constrained ComfyUI workflow lifecycle to the Phase 4A–4C fleet foundation. Approved templates use a fixed built-in node/input allowlist and explicit parameter bindings; jobs require a live session-owned GPU reservation and workspace approval. The coordinator signs node-bound task envelopes, verifies worker-signed progress/results, and enforces bounded image artifacts. The worker only calls its own loopback ComfyUI API. Phase 4C remains read-only AppContainer execution with exact executable allowlists; writable workspace execution is intentionally rejected. Physical worker and GPU validation remain release gates.
+**Current implementation increment:** Phase 4D adds a constrained ComfyUI workflow lifecycle to the Phase 4Aâ€“4C fleet foundation. Approved templates use a fixed built-in node/input allowlist and explicit parameter bindings; jobs require a live session-owned GPU reservation and workspace approval. The coordinator signs node-bound task envelopes, verifies worker-signed progress/results, and enforces bounded image artifacts. The worker only calls its own loopback ComfyUI API. Phase 4C remains read-only AppContainer execution with exact executable allowlists; writable workspace execution is intentionally rejected. Physical worker and GPU validation remain release gates.
 
-**Current implementation increment — Phase 5 drain, updates, remote uninstall and certificate renewal:** Worker revocation returns a coordinator-signed drain command on the next authenticated heartbeat. The main PC can also request `uninstall_fleet_node` with explicit `UNINSTALL` confirmation; this first revokes the worker and queues a durable control request. On its next authenticated heartbeat, the worker receives a coordinator-signed `remote_uninstall` command, cancels active execution/ComfyUI work, persists the revoked state and launches a separate elevated cleanup helper. The helper disables service recovery, stops/deletes the service, waits for the agent process to exit, then removes the application and machine/user identity files. Offline workers remain revoked and receive the command if they reconnect. Worker certificates renew proactively 30 days before expiry using a retry-safe pending-certificate exchange; expired credentials recover over HTTPS relay only after fresh device-key proof, with no work or telemetry accepted on that recovery heartbeat. Enrollment refuses to overwrite an unreadable or malformed existing DPAPI device key and preserves the node ID; recovery requires restoring the original Windows DPAPI context or coordinator revocation followed by the existing approved fresh-pairing flow. Device-key/Node-CA rotation and dashboard-guided recovery remain unimplemented. Physical installed-worker acceptance and production signing remain release gates.
+**Current implementation increment â€” Phase 5 drain, updates, remote uninstall and certificate renewal:** Worker revocation returns a coordinator-signed drain command on the next authenticated heartbeat. The main PC can also request `uninstall_fleet_node` with explicit `UNINSTALL` confirmation; this first revokes the worker and queues a durable control request. On its next authenticated heartbeat, the worker receives a coordinator-signed `remote_uninstall` command, cancels active execution/ComfyUI work, persists the revoked state and launches a separate elevated cleanup helper. The helper disables service recovery, stops/deletes the service, waits for the agent process to exit, then removes the application and machine/user identity files. Offline workers remain revoked and receive the command if they reconnect. Worker certificates renew proactively 30 days before expiry using a retry-safe pending-certificate exchange; expired credentials recover over HTTPS relay only after fresh device-key proof, with no work or telemetry accepted on that recovery heartbeat. Enrollment refuses to overwrite an unreadable or malformed existing DPAPI device key and preserves the node ID; recovery requires restoring the original Windows DPAPI context or coordinator revocation followed by the existing approved fresh-pairing flow. Device-key/Node-CA rotation and dashboard-guided recovery remain unimplemented. Physical installed-worker acceptance and production signing remain release gates.
 
 ---
 
@@ -134,7 +134,7 @@ The installer/agent automatically:
 7. Discovers the main node over mDNS and opens a TLS 1.3 mTLS connection; if LAN is unavailable, uses signed HTTPS relay heartbeats.
 8. Reports health/connection status and accepts only coordinator-signed, separately granted, exact-executable read-only jobs in the AppContainer. Unrestricted shell execution and workspace writes remain disabled.
 
-If discovery fails, the agent continues retrying in the background and uses the relay path when available. A normal user should not need to troubleshoot this. A small optional status window may say **Finding main PC…** or **Waiting for approval**; it must not become a required setup wizard.
+If discovery fails, the agent continues retrying in the background and uses the relay path when available. A normal user should not need to troubleshoot this. A small optional status window may say **Finding main PCâ€¦** or **Waiting for approval**; it must not become a required setup wizard.
 
 ### 2.4 Approve once on the main PC
 
@@ -180,7 +180,7 @@ The user can rename a node or change its policy from the main dashboard without 
 
 ### 2.6 Removing a computer
 
-From **Nodes → [computer] → Remove / Revoke**:
+From **Nodes â†’ [computer] â†’ Remove / Revoke**:
 
 1. Confirm the action.
 2. Main coordinator revokes the device certificate and blocks its node ID.
@@ -512,8 +512,8 @@ The user should not operate this state machine. It exists to make the service re
 | `DISCOVERED` | Found main PC | Verify coordinator identity |
 | `PENDING_APPROVAL` | Waiting for approval | Stay connected/retry status; execute nothing |
 | `PAIRING` | Securing connection | Verify signed provisioning and install certificate |
-| `ONLINE_LAN` | Online · LAN | Heartbeat and accept authorized jobs |
-| `ONLINE_RELAY` | Online · Relay | Same policy over authenticated relay |
+| `ONLINE_LAN` | Online Â· LAN | Heartbeat and accept authorized jobs |
+| `ONLINE_RELAY` | Online Â· Relay | Same policy over authenticated relay |
 | `DEGRADED` | Needs attention | Report diagnostics; restrict risky operations |
 | `OFFLINE` | Reconnecting | Retry discovery and relay with backoff |
 | `REVOKED` | Access revoked | Stop jobs, invalidate credentials and require fresh pairing |
@@ -626,15 +626,15 @@ Enforce unique normalized nicknames and public-key fingerprints, foreign keys, i
 | New node is found | Waiting for approval | Pending only; no jobs |
 | LAN discovery is blocked | Finding main PC / Connecting | Retry and use relay automatically |
 | Main PC changes IP | Reconnecting briefly | Re-discover and validate same identity |
-| Wi-Fi disconnect / laptop sleeps | Offline · Reconnecting | Background retry |
+| Wi-Fi disconnect / laptop sleeps | Offline Â· Reconnecting | Background retry |
 | Main MCP restarts | Reconnecting briefly | Agent reconnects; registry/policy reload |
-| LAN path fails | Online · Relay | Switch to authenticated relay |
-| LAN becomes available | Online · LAN | Switch back automatically |
+| LAN path fails | Online Â· Relay | Switch to authenticated relay |
+| LAN becomes available | Online Â· LAN | Switch back automatically |
 | Main PC is offline | Main offline | No new jobs; worker fails closed |
 | Agent crashes | Reconnecting / Needs attention | Windows service restart and diagnostics |
 | Certificate expires | Securing connection / Needs attention | Authenticated renewal or admin recovery |
 | Node is revoked | Access revoked | Active session closed; reconnect rejected |
-| Update fails | Update failed · Rolled back | Restore last verified version |
+| Update fails | Update failed Â· Rolled back | Restore last verified version |
 | Coordinator identity changes unexpectedly | Trust verification failed | Reject connection; require trusted recovery |
 | Duplicate hostname | Separate pending device | Unique node IDs; admin assigns distinct names |
 | Same identity connects twice | Security warning / Session conflict | Enforce one-session policy and audit |
@@ -693,7 +693,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 ### Phase 4 -- Unified fleet execution
 
-**Phase 4A — Remote hardware inventory and health telemetry (implemented in code; physical worker acceptance pending)**
+**Phase 4A â€” Remote hardware inventory and health telemetry (implemented in code; physical worker acceptance pending)**
 - Collect bounded CPU model/core count/utilization, RAM capacity/usage, up to eight disk volumes, NVIDIA GPU model/VRAM/utilization/temperature, process count and top ten process resource summaries. Do not collect command lines, file contents or environment secrets.
 - Include the telemetry snapshot in both LAN and HTTPS-relay heartbeat envelopes; the worker Ed25519 signature covers the telemetry payload as well as the heartbeat nonce and timestamp.
 - Validate schema, timestamp, numeric bounds, collection counts and an 8 KiB payload ceiling on the main coordinator before persistence.
@@ -701,7 +701,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Display CPU, RAM, GPU and telemetry freshness in the main Nodes dashboard.
 - Keep this phase read-only: no shell execution, file access, process control or GPU workload submission.
 
-**Phase 4B — Remote file operations (implemented in code; physical acceptance pending)**
+**Phase 4B â€” Remote file operations (implemented in code; physical acceptance pending)**
 - Implemented worker-side confined primitives for tree, search, read, write, edit and read-only diff in `node_agent/file_ops.py`.
 - Enforce relative paths beneath an explicit granted root, reject parent traversal and symlink components, cap file sizes and result counts, and use atomic replacement for writes.
 - Added focused worker sandbox tests for read/write/edit/tree/search/diff, traversal, oversized files and symlink rejection.
@@ -712,7 +712,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Added automated tests for grant revocation, write-lock enforcement, task signature/tamper, replay/idempotency, worker result signatures, and TLS 1.3 dispatch/result flow.
 - Physical LAN/relay worker acceptance, failure-injection, and independent security review remain release gates.
 
-**Phase 4C — Controlled remote execution (read-only implemented; writeback pending)**
+**Phase 4C â€” Controlled remote execution (read-only implemented; writeback pending)**
 - Added coordinator-owned fleet_remote_execution_grants and fleet_remote_execution_jobs. A separate execution grant is bound to one approved worker, one live main-side workspace approval, one MCP session, an exact list of absolute .exe paths, a maximum runtime and a short grant lifetime.
 - Added coordinator-signed, node-bound, short-lived execution-task envelopes over the existing authenticated LAN mTLS and signed HTTPS relay heartbeat paths. The worker verifies the coordinator signature, target node, expiry, exact executable allowlist, argument bounds and read-only workspace policy before launch.
 - Added a per-job AppContainer runner. It verifies TokenIsAppContainer, an empty capability set and Low integrity before resuming the suspended process. The workspace is granted read/execute only; private temp/profile directories are separately writable. The child receives a minimal environment, no inherited handles except stdin/stdout/stderr, no network capabilities, and a Job Object with process-count, memory, CPU-time and kill-on-close limits.
@@ -724,12 +724,12 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - The Node Agent service itself remains LocalSystem. The child token is a Windows AppContainer derived from that service token, not a separately provisioned local user account; the child is checked for AppContainer state, zero capabilities and Low integrity before resume. Do not describe this as a separate non-admin logon account.
 - Do not treat this as production acceptance yet: validate the actual installed service-origin token on a secondary PC, process-tree descendant termination, grant expiry/revocation during a live job, LAN/relay operation and independent Windows security review.
 
-**Phase 4D — GPU workload orchestration (implemented in code; physical GPU-worker acceptance pending)**
+**Phase 4D â€” GPU workload orchestration (implemented in code; physical GPU-worker acceptance pending)**
 
 **GPU selection and reservation**
 - Implemented `src/remote_builder_mcp/gpu_scheduler.py` and MCP tools `select_gpu_node`, `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations`. Selection uses online, trusted nodes and worker-signed telemetry no older than 60 seconds; the main node samples its own GPU telemetry on demand.
 - Selection supports minimum free VRAM, GPU-name matching, exact node targeting, maximum GPU utilization and maximum temperature. Invalid, stale, malformed or unavailable telemetry is rejected.
-- Coordinator-owned SQLite VRAM reservations are keyed by node/GPU index and MCP session. Reservation creation is serialized with `BEGIN IMMEDIATE`, subtracts active reservations from reported free VRAM, requires fresh capacity, expires automatically (30–3600 seconds), and can be released/listed only by its owning session. Reservation/release events are audited.
+- Coordinator-owned SQLite VRAM reservations are keyed by node/GPU index and MCP session. Reservation creation is serialized with `BEGIN IMMEDIATE`, subtracts active reservations from reported free VRAM, requires fresh capacity, expires automatically (30â€“3600 seconds), and can be released/listed only by its owning session. Reservation/release events are audited.
 
 **Approved ComfyUI workflow lifecycle**
 - Added coordinator-owned workflow templates and jobs in `src/remote_builder_mcp/fleet_comfyui.py`. Template registration requires a live workspace approval belonging to the calling MCP session; submission requires the same session, an online/trusted/non-revoked target worker, and a live GPU reservation and workspace approval that both remain valid for the requested workflow timeout plus a 30-second safety margin.
@@ -746,7 +746,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 ### Phase 5 -- Updates, removal and operational polish (partial)
 
-**Implemented — worker revocation and signed remote drain**
+**Implemented â€” worker revocation and signed remote drain**
 - Added the MCP action `revoke_fleet_node`; destructive revocation requires the exact confirmation string `REVOKE`. The main coordinator is never revocable.
 - Revocation invalidates the worker certificate and grants, cancels coordinator-tracked file/execution/ComfyUI jobs, releases the worker's GPU reservations and records an audit event.
 - A revoked worker can make a final proof-of-possession heartbeat using its registered certificate. The coordinator verifies the worker signature and nonce, then returns a coordinator-signed `status=revoked` acknowledgement with a node-bound, nonce-bound drain command. That special response does not accept telemetry/results, mark the worker online or dispatch tasks.
@@ -754,7 +754,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - If the worker is offline when revoked, it receives the drain command only when it reconnects. A worker that cannot reach the coordinator cannot receive a remote command; its already-running local work remains bounded by its local timeout/cancellation behavior.
 - Automated tests cover the signed drain acknowledgement, nonce replay rejection, worker-side active-runner cancellation, invalid command rejection, revocation cascade and main-node protection.
 
-**Implemented — signed staged agent update and rollback pipeline**
+**Implemented â€” signed staged agent update and rollback pipeline**
 - Added `publish_fleet_agent_update` and `revoke_fleet_agent_update` MCP tools. Publishing requires a semantic version, HTTPS package URL, SHA-256, byte size and explicit target worker IDs. Release manifests are signed with the coordinator Ed25519 identity key; versions must increase monotonically. Revocation requires `confirmation="REVOKE"`.
 - Workers report their version in the signed heartbeat. The coordinator offers a release only to its target nodes and only when the worker is idle; while an update is offered, no new file/execution/ComfyUI task is dispatched to that worker.
 - The worker verifies the manifest signature, protocol, target node, version, HTTPS URL, package size and SHA-256. HTTPS redirects cannot downgrade to HTTP. The update ZIP must contain exactly `RobistNodeAgent.exe`; its extracted size and Windows PE header are checked before staging.
@@ -762,13 +762,13 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - `scripts/build-fleet-agent.ps1 -Version 1.2.3` builds the service and installer, bundles the updater helper into the installer, and emits `dist/RobistNodeAgent-1.2.3-update.zip` plus its SHA-256 and size in `dist/build-info.json`. The ZIP contains only the agent executable. Host the ZIP over HTTPS and publish its metadata through the MCP tool.
 - Automated tests cover manifest signing/verification, target restrictions, monotonic versioning, failed-release suppression, package hash/size validation, archive contents, staging and updater launch. The PowerShell updater parses successfully, and the Windows development build completed.
 
-**Implemented — revoked-identity re-pair and local uninstall cleanup**
+**Implemented â€” revoked-identity re-pair and local uninstall cleanup**
 - After the agent verifies a coordinator-signed drain command, it persists `status=revoked` locally. On the next installer run, `_prepare_fresh_pairing` detects that state in either LocalAppData or ProgramData and retires both old agent-state directories before enrollment proceeds.
 - Fresh enrollment generates a new device key and node ID, uses a new one-time invitation, and remains pending until the main PC approves it. The old coordinator node remains revoked; its audit history is retained.
 - Local uninstall stops/removes the Windows service, removes the Program Files application directory, and deletes both LocalAppData and ProgramData `Robist/NodeAgent` state directories, including DPAPI-protected key blobs and worker certificates. This is application-level file cleanup, not forensic media sanitization, and it does not itself revoke the coordinator node; revoke centrally first.
 - Automated lifecycle tests cover revoked-state cleanup, preservation of approved identities and removal of application state.
 
-**Implemented — coordinator-authorized remote uninstall**
+**Implemented â€” coordinator-authorized remote uninstall**
 - Added the MCP tool `uninstall_fleet_node(node_id, confirmation)`. It requires exact `confirmation="UNINSTALL"`, rejects the main node through the existing worker-only revocation path, revokes the worker certificate/grants/jobs/GPU reservations first, and creates a durable per-node remote-uninstall request that is re-offered on authenticated heartbeats until the worker exits.
 - A revoked worker's next authenticated heartbeat receives a coordinator-signed `remote_uninstall` control command bound to its node ID and that heartbeat's nonce. LAN and HTTPS relay share the same heartbeat response contract. The coordinator records each command send in fleet events and re-offers the same request with a fresh heartbeat-nonce binding on subsequent heartbeats, so a lost response can be retried. An offline worker stays revoked and the request remains pending until it reconnects.
 - The worker verifies the coordinator signature before accepting the command, requests cancellation of active execution and ComfyUI jobs, persists the revoked state, copies the cleanup helper into a dedicated ProgramData staging directory with SYSTEM/Administrators-only ACLs, launches it as a separate process and exits its service loop.
@@ -776,7 +776,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - The helper is bundled in `RobistNodeSetup.exe` and installed alongside the agent. The worker executable itself is not asked to delete its own locked binary.
 - Automated tests cover coordinator authorization/queueing, signature and nonce-bound delivery, revocation-first behavior, worker command validation, active-runner cancellation, helper staging and invalid-target rejection.
 
-**Implemented — proactive worker certificate renewal and expired-certificate recovery**
+**Implemented â€” proactive worker certificate renewal and expired-certificate recovery**
 - The coordinator starts renewal when the current worker certificate has 30 days or less remaining and the worker has no active execution/ComfyUI job or unacknowledged result. It stages a new 90-day client certificate for the same approved Ed25519 device public key and node URI; no new invitation, node ID or execution grant is created.
 - The replacement is stored as a pending credential. The current certificate remains registered until the worker presents the replacement in a subsequent proof-of-possession heartbeat. The coordinator then promotes the pending certificate and clears the pending fields. If a heartbeat response is lost, the same pending certificate is re-offered, so the old credential remains usable until the replacement is proven.
 - The coordinator signs the renewal envelope inside the heartbeat acknowledgement. The worker verifies the signed response, Node CA signature, node URI, client-auth EKU, exact device-key binding, serial and validity window, then atomically replaces its local certificate and reconnects with the new credential.
@@ -784,10 +784,48 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Revoked workers are never renewed and continue to receive only their signed drain/uninstall control response.
 - Automated tests cover proactive renewal, lost-response retry, promotion only after the replacement certificate is presented, expired-certificate relay recovery, LAN recovery rejection and device-key mismatch rejection.
 
-**Implemented — dashboard worker-certificate lifecycle visibility**
+**Implemented â€” dashboard worker-certificate lifecycle visibility**
 - Added a coordinator-side, non-secret credential-status query that exposes only certificate lifecycle metadata: missing, valid, expiring, expired or revoked; remaining whole days; and whether a replacement certificate is staged.
 - The Nodes dashboard now shows the selected worker's certificate status, remaining days and pending-renewal state alongside identity and telemetry details. It never displays certificate PEM, private key material or other credential secrets.
 - Added regression coverage for valid, expiring, renewal-pending and revoked states. This is visibility/diagnostics only; it does not rotate device keys or the Node CA and does not recover damaged DPAPI identity material.
+
+### Device-key rotation â€” next Phase 5 implementation (not implemented)
+
+Certificate renewal above is **not** device-key rotation: it reissues an X.509 certificate for the same registered Ed25519 public key. The repository currently has no coordinated worker device-key rotation protocol. Do not report this item complete until the following end-to-end flow and tests exist.
+
+**Required protocol and state transitions**
+
+1. **Coordinator request:** The main PC creates an auditable, expiring, single-use rotation request for one approved, non-revoked worker. Rotation starts only while the worker is idle. The request is bound to the node ID, rotation ID, current public-key fingerprint, coordinator identity and a fresh challenge.
+2. **Worker stages a new identity:** The worker generates a new Ed25519 key pair locally. The new private key is protected with the same Windows DPAPI protection policy as the active key and written to a separate pending file using an atomic write. The active key, node ID and active certificate are not overwritten.
+3. **Dual proof of possession:** The worker submits the new public key and two signatures over the same canonical, domain-separated rotation transcript: one from the currently registered key authorizing replacement, and one from the proposed key proving possession. The transcript binds node ID, rotation ID, coordinator challenge, both key fingerprints, timestamp and protocol version. A new-key-only request is never sufficient.
+4. **Coordinator stages the replacement certificate:** The coordinator verifies the old signature against the currently registered key, verifies the new signature against the submitted public key, checks request expiry/replay/revocation/idle state, and records the pending public key. It issues a pending worker certificate for the new public key. The old public key and certificate remain authoritative and usable until promotion.
+5. **Worker validates and stages certificate:** The worker accepts the pending certificate only inside a coordinator-signed response. It verifies the active trusted Node CA chain, certificate signature, exact node URI, client-auth EKU, serial, validity bounds and exact match to the staged private key. Certificate and pending-key files are atomically persisted; the active pair remains intact.
+6. **New-key commit proof:** The worker opens a proof-only heartbeat using the pending certificate and new private key. The coordinator accepts this path only for the matching pending rotation and verifies possession against the pending public key. This commit heartbeat must not ingest telemetry/results or dispatch file, execution or ComfyUI work.
+7. **Atomic coordinator promotion:** Only after valid new-key proof does the coordinator atomically promote the pending public key and certificate, clear pending rotation state and audit the promotion. The response is signed by the coordinator and bound to the rotation ID and heartbeat nonce. Retries must be idempotent if the response is lost.
+8. **Worker promotion:** After verifying the signed promotion acknowledgement, the worker atomically promotes the pending private key/certificate to active state and removes pending/backup material safely. If the acknowledgement is lost, the worker retries with the pending pair and the coordinator returns the already-committed result; neither side may silently fall back to an unrelated key.
+
+**Failure and safety rules**
+- The old key remains authoritative until the coordinator has verified the new-key commit proof. A staged request or certificate alone never changes the registered identity.
+- Revocation cancels pending rotation. Expired, replayed, mismatched, stale or cross-node rotation messages are rejected.
+- If the old DPAPI-protected key cannot be opened, rotation must stop and preserve the original blob and node ID. Rotation is not a recovery bypass. Use the separately approved fresh-pairing/revocation workflow when the old key is irrecoverable.
+- A crash or lost network response at every transition must be retry-safe. Never leave the coordinator and worker with no mutually accepted credential.
+- Rotation must work over both LAN mTLS and HTTPS relay, but relay remains application-message authenticated; do not claim relay mTLS.
+- No private key leaves the worker, enters SQLite, appears in logs, or is included in support bundles.
+
+**Required automated acceptance**
+- Valid old+new dual proof succeeds; old-key-only, new-key-only, wrong-node, wrong-rotation, wrong-challenge and tampered-transcript proofs fail.
+- Pending certificate is bound to the new key and active credential remains unchanged before commit proof.
+- Coordinator promotion is impossible before the new certificate/key is presented and verified.
+- Lost response/retry before and after coordinator promotion is idempotent; worker can finish local promotion after restart.
+- Replay, expiry, revoked worker, concurrent rotation, active-job rotation and certificate/key mismatch are rejected.
+- DPAPI decrypt failure preserves the original key and identity files and does not create a replacement key.
+- LAN and relay protocol paths exercise the same signed state machine.
+
+### Separate remaining Phase 5 work
+
+- **Node CA rotation:** a distinct dual-trust rollover protocol for coordinator transport certificates and worker certificates. Stage a new CA, distribute and acknowledge the new trust anchor through currently trusted coordinator-signed messages, issue replacement certificates, maintain old/new trust overlap during migration, and retire the old CA only after all active workers have migrated or been explicitly revoked. This must not be conflated with worker device-key rotation.
+- **Damaged-identity recovery:** dashboard-guided, explicitly authorized recovery for DPAPI-unavailable or corrupted identity state. Preserve fail-closed behavior; never silently replace an existing key or reuse its node ID with a different key.
+- **Dashboard diagnostics:** update progress/logs, actionable certificate/identity recovery status, and a secret-scrubbed support bundle.
 
 **Verification and release boundary**
 - Full unittest discovery after dashboard credential-status visibility: **95 passed, 1 skipped** (symlink creation unavailable); focused certificate-renewal tests: **6 passed**; focused remote-uninstall tests: **5 passed**.
@@ -797,9 +835,10 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - The actual service stop/replace/restart/health-failure rollback, certificate renewal/recovery on an installed service, and uninstall/re-pair have not been exercised on a separately installed physical worker. Treat live update/rollback, fresh re-pair/uninstall, three-PC LAN/relay behavior, production Authenticode signing and independent security review as release gates.
 
 **Still required**
-- Device-key rotation, Node CA rotation and an approved recovery workflow when the DPAPI-protected device private key is damaged or unavailable. Enrollment now fails closed, preserves the original key file and node ID, and instructs the operator to restore the original Windows DPAPI context or revoke and use approved fresh pairing; no silent key replacement occurs. Phase 5 now renews worker X.509 certificates while preserving the approved device key.
+- Coordinated device-key rotation as specified in the new **Device-key rotation â€” next Phase 5 implementation** section: dual old/new proof, pending certificate staging, new-key proof-only commit heartbeat, coordinator promotion only after proof, retry-safe worker promotion and fail-closed rollback behavior. Existing certificate renewal is separate and preserves the current device key.
+- Node CA rotation as a separate dual-trust rollover, plus dashboard-guided recovery for damaged/unavailable DPAPI identity. Current enrollment fails closed, preserves the original key blob and node ID, and requires restoration of the original DPAPI context or coordinator revocation followed by approved fresh pairing; it must not silently replace the key.
 - Physical acceptance of coordinator-authorized remote uninstall, including service recovery suppression, process shutdown, helper cleanup, offline delivery and post-uninstall verification. The code removes application files but does not provide forensic media sanitization.
-- Dashboard update progress/logs, diagnostics and a secret-scrubbed support bundle.
+- Dashboard update progress/logs, actionable identity/certificate diagnostics and a secret-scrubbed support bundle.
 - Physical acceptance across main PC, GPU PC and work laptop.
 
 ### Phase 6 -- Security and resilience release gate
@@ -814,7 +853,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 ### User experience
 1. Main PC still starts from the existing `start.bat`; no main-node reinstall or service migration is required.
-2. Main dashboard has one **Nodes → Add Computer** flow.
+2. Main dashboard has one **Nodes â†’ Add Computer** flow.
 3. A user can install a secondary node by double-clicking one signed `RobistNodeSetup.exe`.
 4. Installer requires no Python, Git, manual IP/port, API key, Cloudflare token or environment configuration.
 5. The new PC appears as pending and cannot execute jobs before approval.
@@ -846,7 +885,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 **On main PC**
 1. Double-click `start.bat` if the main MCP is not already running.
-2. Open tray dashboard → **Nodes → Add Computer**.
+2. Open tray dashboard â†’ **Nodes â†’ Add Computer**.
 3. Create the invitation and download `RobistNodeSetup.exe`.
 
 **On GPU PC**
@@ -858,7 +897,7 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 1. Open the pending device card.
 2. Verify its displayed identity phrase/fingerprint and hardware.
 3. Click **Approve node**.
-4. Confirm it appears as **Online · LAN** or **Online · Relay**.
+4. Confirm it appears as **Online Â· LAN** or **Online Â· Relay**.
 
 **In ChatGPT**
 - Keep using the existing `https://builder-mcp.robist.com/mcp` connector.
@@ -912,4 +951,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phases 1–4D are implemented in code and covered by automated tests, but physical worker/GPU acceptance remains outstanding. Phase 5 is partial: signed drain, signed staged update/rollback, fresh-identity re-pair, local credential-file cleanup, coordinator-authorized remote uninstall and proactive/recoverable worker X.509 certificate renewal are implemented in code. Remote uninstall revokes first and sends a signed command on the next authenticated heartbeat; its PowerShell helper is packaged in the setup executable. Installed-worker service shutdown/removal and physical offline-delivery acceptance, live update rollback, device-key/Node-CA rotation, damaged-DPAPI-key recovery, dashboard diagnostics and physical acceptance remain outstanding. Phase 6 security/resilience acceptance is not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Writable remote execution and unrestricted shell execution remain prohibited.
+**Implementation boundary:** Phases 1-4D are implemented in code and covered by automated tests, but physical worker/GPU acceptance remains outstanding. Phase 5 is partial: signed drain, signed staged update/rollback, fresh-identity re-pair, local credential-file cleanup, coordinator-authorized remote uninstall, proactive/recoverable worker X.509 certificate renewal and dashboard certificate lifecycle visibility are implemented in code. Remote uninstall revokes first and sends a signed command on the next authenticated heartbeat; its PowerShell helper is packaged in the setup executable. Coordinated device-key rotation (dual proof and staged promotion), separate Node CA rollover, dashboard-guided damaged-DPAPI recovery, update progress/diagnostics/support bundle, installed-worker service teardown and physical acceptance remain outstanding. Phase 6 security/resilience acceptance is not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Writable remote execution and unrestricted shell execution remain prohibited.

@@ -282,3 +282,29 @@ Resume the multi-node fleet implementation, keep the architecture document curre
 
 ### Commit
 - Pending full-suite verification and commit.
+
+## 2026-12-31 — Phase 5 device-key rotation requirements audit
+
+### Request
+Review `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` against the current implementation to identify the actual remaining work and define the next implementation priority without conflating certificate renewal with device-key rotation.
+
+### Findings
+- Existing worker certificate renewal issues a replacement X.509 certificate for the same registered Ed25519 device key. It is not device-key rotation.
+- Current worker heartbeat authentication accepts only the registered device public key; no pending device-key state or dual old/new proof protocol exists.
+- Worker enrollment fails closed when DPAPI cannot decrypt an existing device key, preserving the key blob and node ID. That is safe behavior, not a dashboard-guided recovery workflow.
+- Node CA rollover is a separate missing trust-chain migration and must not be bundled into worker key rotation.
+- Dashboard certificate lifecycle visibility exists, but update progress/logs, actionable identity diagnostics and a secret-scrubbed support bundle remain incomplete.
+
+### Documentation changes
+- Added an explicit device-key rotation state machine: coordinator request, local pending-key generation, dual proof, pending certificate issuance, worker validation/staging, proof-only commit heartbeat, coordinator promotion and retry-safe worker promotion.
+- Defined fail-closed, revocation, expiry, replay, lost-response and DPAPI failure rules.
+- Added automated acceptance criteria for dual proof, pre-promotion safety, idempotent retries, LAN/relay parity and DPAPI preservation.
+- Separated Node CA dual-trust rollover, damaged-identity recovery and dashboard diagnostics into distinct Phase 5 deliverables.
+- Updated the phase summary and implementation boundary to keep all of these items marked pending.
+
+### Verification
+- Documentation reviewed against `fleet_security.verify_worker_heartbeat`, worker heartbeat paths and `node_agent.enroll._load_device_key`.
+- No runtime code changed in this documentation audit; no test result is being claimed for the proposed rotation protocol.
+
+### Commit
+- Pending diff review and commit.
