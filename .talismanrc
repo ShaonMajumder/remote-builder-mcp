@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 863b97ec85981cfbe340724607bf73a9927814859722b5cfaf79086ac71e7a34
+    checksum: dc78144733a46c576a438403b503fd702dabc25d90b244d6cd2e4d72cd4ba07a
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: 6e18040e89c16a0b7d5a71435d90ba9b772cb62cc3e937988906cf24a11fedc1
+    checksum: 6df0672b841cd08de70144bf82a77180fcf5e9bd5ecdace96512f202a116d566
   - filename: docs/PHASE_5_CERTIFICATE_RENEWAL_2026-12-31.md
     checksum: 2694ef45642ec9e92fca5f42d3235e63a819d40ffecb61102d986f4d1e6b9c55
 
@@ -99,7 +99,7 @@ fileignoreconfig:
   - filename: tests/test_fleet_updates.py
     checksum: d4e80a1727964a4287014557aa18020701ce35014e6014a0ad1013399f247cbe
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 8423660727c2ae8511a11643a913e1b6323f0b33e4113f1bbc7684c85ee8eafe
+    checksum: dc78144733a46c576a438403b503fd702dabc25d90b244d6cd2e4d72cd4ba07a
   - filename: node_agent/update_manager.py
     checksum: 3859ccd0589a25e6c99b62567590b6ce6d249b71c0f3ec803a576b5a9a359afe
   - filename: node_agent/README.md
@@ -107,7 +107,7 @@ fileignoreconfig:
   - filename: tests/test_fleet_security.py
     checksum: aaf95d7ef1b11f0871251662bd575d5af646346210b2f0d01069fd28572b1fcd
   - filename: AGENT.md
-    checksum: cc135e973e4db06e732e878322502ded31bd54bc1bca9ec0e06c7c2b294754e0
+    checksum: 6df0672b841cd08de70144bf82a77180fcf5e9bd5ecdace96512f202a116d566
   - filename: docs/PHASE_5_REMOTE_UNINSTALL_2026-12-31.md
     checksum: 271beaaed3a75a46390a3c8b87c052a3a1d9f59a846feecc9972377586cb1b3b
   - filename: node_agent/remote_uninstall.ps1
@@ -121,3 +121,8 @@ fileignoreconfig:
     checksum: 582a6f056d455aef05619155eaf0ec0493dd3c4ab8a3853c9ad3f6a6c1d70f86
   - filename: tests/test_node_identity_lifecycle.py
     checksum: d3c8152ca58462f9ec0b949ae9fb4e933cb4deb76e73a081f8ed2178bcbee0c3
+
+  - filename: AGENT.md
+    checksum: 6df0672b841cd08de70144bf82a77180fcf5e9bd5ecdace96512f202a116d566
+  - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
+    checksum: dc78144733a46c576a438403b503fd702dabc25d90b244d6cd2e4d72cd4ba07a

@@ -333,3 +333,24 @@ Check `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` against the implementation, finish
 
 ### Commit
 - Committed as `feat(fleet): coordinate worker device-key rotation`; not pushed.
+
+
+## 2026-12-31 — Multi-node fleet remaining-work roadmap
+
+### Request
+Identify what remains to complete in `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` after coordinated worker device-key rotation, and document an actionable, prioritized completion plan.
+
+### Documentation changes
+- Added a prioritized P0/P1/P2 completion roadmap with explicit exit criteria.
+- P0: separate Node CA dual-trust rollover; physical three-PC LAN/relay/GPU acceptance; installed-service update/rollback, certificate lifecycle, rotation and remote-uninstall acceptance; production Authenticode signing and per-invitation installer bootstrap.
+- P1: dashboard-guided damaged-DPAPI/identity recovery; update progress and sanitized diagnostics/support bundle; operational backup/restore, incident-response and maintenance runbooks.
+- P2: threat-model and negative security testing, independent security review, and evidence-based release sign-off.
+- Clarified that implemented device-key rotation, worker certificate renewal, signed drain/uninstall delivery and certificate lifecycle visibility should not be reimplemented absent regressions.
+- Identified Node CA rollover as the next engineering milestone, with physical acceptance scheduled in parallel. The document explicitly states that automated tests/build success alone do not establish production readiness.
+
+### Verification
+- Reviewed the inserted roadmap in context with the current Phase 5 implementation and release-boundary statements.
+- Documentation-only change; no runtime code or test result changed.
+
+### Commit
+- Pending diff review and commit.

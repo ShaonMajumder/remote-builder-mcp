@@ -848,6 +848,77 @@ Certificate renewal above is **not** device-key rotation: it reissues an X.509 c
 - Dashboard update progress/logs, actionable identity/certificate diagnostics and a secret-scrubbed support bundle.
 - Physical acceptance across main PC, GPU PC and work laptop.
 
+### Remaining completion plan — prioritized work and exit criteria
+
+The following is the outstanding delivery plan after the implemented Phase 5 device-key rotation. Do not reopen or reimplement completed coordinator/worker rotation, certificate renewal, signed drain, remote-uninstall command delivery, or dashboard certificate lifecycle visibility unless a regression is found. The remaining items are distinct work packages.
+
+#### P0 — Complete before calling the fleet production-ready
+
+1. **Node CA rollover (separate from worker device-key rotation)**
+   - Design and implement a coordinator-signed, dual-trust migration for the Node CA.
+   - Distribute the new trust anchor only over currently trusted coordinator-signed channels; require worker acknowledgement before issuing/accepting replacement certificates.
+   - Support overlap of old and new CA chains, interrupted migration, restart/retry, offline workers, revoked workers and rollback.
+   - Retire the old CA only after every non-revoked worker has migrated or has been explicitly revoked.
+   - Never distribute the CA private key to workers; never accept an untrusted replacement root.
+   - **Exit criteria:** automated tests cover old/new trust overlap, tampering, replay, partial rollout, lost acknowledgements, offline/reconnected workers, rollback and retirement gating; a physical multi-worker rehearsal completes without stranding a node.
+
+2. **Physical multi-node acceptance (main PC + GPU PC + work laptop)**
+   - Exercise real installation, approval, LAN mTLS, relay fallback, LAN-to-relay and relay-to-LAN transitions, DHCP/network changes, sleep/resume, firewall interruption and main-coordinator restart.
+   - Verify GPU discovery/reservation, ComfyUI workflow dispatch, artifact transfer, cancellation, concurrent jobs and resource release on the actual GPU worker.
+   - Verify remote file operations and exact-executable read-only AppContainer jobs against approved and denied workspaces; confirm writable remote execution and unrestricted shell remain unavailable.
+   - Test offline revocation and delivery of signed drain/uninstall controls after reconnect.
+   - **Exit criteria:** capture a repeatable test record for each physical machine and network path; no unauthorized job or file access; no leaked reservation; worker recovers without manual credential editing.
+
+3. **Installed-service update, rollback, renewal and removal acceptance**
+   - On a separately installed Windows worker, exercise signed update download, signature/hash validation, service stop/replace/restart, health check, failed-update rollback and recovery after power/network interruption.
+   - Exercise proactive certificate renewal, expired-certificate relay recovery, coordinated device-key rotation, lost commit acknowledgement and restart recovery on the installed service (not only unit-test fixtures).
+   - Exercise coordinator-authorized remote uninstall while online and offline, including service recovery suppression, helper ACLs, process shutdown, service deletion and app/state cleanup.
+   - Verify the documented limitation: uninstall is application cleanup, not forensic media sanitization; command delivery is not proof of completed removal.
+   - **Exit criteria:** signed test evidence from a physical worker; rollback restores a working prior version; no active credential is lost before its replacement is committed; cleanup leaves no running service or agent process.
+
+4. **Production installer and update signing**
+   - Obtain and protect the organization’s Authenticode code-signing certificate and define signing ownership, timestamping, renewal and revocation procedures.
+   - Sign the installer, agent, updater, cleanup helper and release artifacts as appropriate; verify signatures before install/update/execute.
+   - Complete per-invitation bootstrap/bundling so the normal onboarding flow does not depend on manually transferring an exported invitation JSON, while preserving short-lived single-use enrollment and coordinator fingerprint verification.
+   - **Exit criteria:** clean-machine installation succeeds using the signed release artifact; invalid, modified, expired or untrusted signatures are rejected; build provenance and SHA-256 hashes are published with the release.
+
+#### P1 — Complete before broad operator rollout
+
+5. **Dashboard-guided damaged-identity recovery**
+   - Add actionable states for DPAPI decryption failure, missing/corrupt active identity, pending-rotation recovery and certificate/CA trust mismatch.
+   - Provide safe operator choices: restore the original Windows DPAPI context/backup, or revoke the old node and perform approved fresh pairing with a new identity.
+   - Do not silently regenerate a key, reuse a node ID with a different key, bypass certificate validation or expose private-key material.
+   - **Exit criteria:** dashboard explains the cause and safe next step; recovery is audited; tests prove original key blobs are preserved and unsafe identity replacement is rejected.
+
+6. **Update and fleet diagnostics**
+   - Add per-node update stages and timestamps (available, downloading, verifying, installing, health-checking, succeeded, rolled back, failed), with actionable sanitized error messages.
+   - Add identity/certificate/CA lifecycle diagnostics and clear recovery actions without displaying PEM, private keys, DPAPI blobs, invitation secrets or bearer tokens.
+   - Produce an operator-triggered support bundle containing version/build metadata, sanitized logs, service state, connection path, certificate fingerprints/status and relevant diagnostics.
+   - Scrub secrets and personal/workspace content; bound bundle size and retention; require explicit operator action before export.
+   - **Exit criteria:** tests inject representative failures and assert useful status plus secret redaction; support bundle inspection confirms no credentials or workspace file contents.
+
+7. **Operational hardening and runbooks**
+   - Document backup/restore for coordinator identity, Node CA, registry/database and audit history; define recovery objectives and key-custody responsibilities.
+   - Document upgrade/rollback, CA rollover, worker re-pairing, revocation, offline-node handling and incident response.
+   - Add retention/rotation policies for logs and audit records, health monitoring and alerting for coordinator/relay degradation.
+   - **Exit criteria:** a second operator can follow the runbooks on a clean test environment and restore the coordinator without undocumented manual steps.
+
+#### P2 — Independent assurance and release sign-off
+
+8. **Security and resilience review**
+   - Perform a threat-model review of coordinator compromise, malicious/compromised workers, relay compromise, invitation theft/replay, cloned disks, local administrator compromise, update supply chain, CA rollover and recovery.
+   - Run negative tests for LAN spoofing, relay message tampering, replay, certificate substitution, privilege boundary escape, AppContainer isolation and artifact/path traversal.
+   - Commission an independent security review; track findings to remediation and retest.
+   - **Exit criteria:** no unresolved critical/high findings; accepted residual risks are documented and approved.
+
+9. **Release gate and evidence**
+   - Run the complete automated suite and static/security checks from a clean checkout/build environment.
+   - Attach test reports for the three-PC physical matrix, installed-service lifecycle, signing verification, CA rollover and security review.
+   - Update this document and `AGENT.md` with actual results, commit hashes and any deferred risks. Do not mark a gate complete based only on unit tests or a successful build.
+   - **Exit criteria:** all P0 gates pass; P1 operational tooling is complete or explicitly accepted as a documented launch limitation; P2 review is signed off before production exposure.
+
+**Current release posture:** core software capabilities for Phases 1–5 are substantially implemented and automated-test-covered, but this is not yet a production-ready fleet release. The immediate next engineering milestone should be Node CA rollover design/implementation. In parallel, schedule physical three-PC and installed-service acceptance; these are validation tasks, not substitutes for the remaining code work. Production Authenticode signing and independent security review remain mandatory release gates.
+
 ### Phase 6 -- Security and resilience release gate
 - Run all security acceptance tests in Section 7.7.
 - Test LAN spoofing, relay compromise, invitation replay, worker cloning, certificate expiry/revocation, coordinator rotation and recovery.
