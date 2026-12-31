@@ -12,7 +12,7 @@ Last updated: 2026-12-31
 | Phase 3 — Secure connectivity | Implemented in code | Three-PC LAN/relay acceptance |
 | Phase 4A — Hardware and health telemetry | Implemented in code | Validate on installed GPU PC and work laptop |
 | Phase 4B — Remote file operations | Implemented in code | Physical LAN/relay worker acceptance, race/expiry hardening and security review pending |
-| Phase 4C — Controlled remote execution | Pending | Full implementation |
+| Phase 4C — Controlled remote execution | Pending | Non-admin execution identity, workspace ACL isolation, process-tree containment and security acceptance |
 | Phase 4D — GPU workload orchestration | Pending | Full implementation |
 | Phase 5 — Updates and lifecycle | Pending | Full implementation |
 | Phase 6 — Security acceptance | Pending | Full release gate |
@@ -72,7 +72,7 @@ Last updated: 2026-12-31
 - Physical installation and service start/stop/recovery on the GPU PC and work laptop have not been performed.
 - The direct LAN mTLS and relay paths still need a real three-PC network acceptance run, firewall/mDNS validation, sleep/resume and main-node restart testing.
 - Phase 4A telemetry has automated coverage but has not yet been validated on the two physical secondary PCs.
-- Phase 4B remote file operations are implemented in code; physical secondary-PC LAN/relay acceptance remains pending. Arbitrary remote command, pytest, desktop/process control and GPU workload execution are not enabled.
+- Phase 4B remote file operations are implemented in code; physical secondary-PC LAN/relay acceptance remains pending. Phase 4C command execution is intentionally disabled until a non-administrator execution identity, workspace ACL confinement, process-tree containment and secret minimization are implemented and tested. Pytest, desktop/process control and GPU workload execution are not enabled.
 - No signed update/rollback, certificate renewal or unattended re-pair workflow.
 - No full security acceptance suite or independent review.
 
@@ -89,4 +89,4 @@ Existing development artifacts:
 
 Discovery never authorizes a node. A worker becomes Online only after authenticated mTLS or a signed relay heartbeat accepted by the main coordinator. Telemetry and file-operation results are signed by the worker identity and validated by the coordinator before storage. Enrollment approval grants identity/connectivity only; remote file access additionally requires an active session-scoped workspace grant backed by a main-side workspace approval. The main PC remains authoritative for trust, policy and revocation.
 
-See `AGENT-fleet-phase4a-telemetry.md`, `AGENT-fleet-phase2-packaging-phase3-transport.md`, `AGENT-fleet-phase2-enrollment.md`, `node_agent/README.md` and `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`.
+See `AGENT-fleet-phase4a-telemetry.md`, `AGENT-fleet-phase4b-remote-file-ops.md`, `AGENT-fleet-phase4c-security-gate.md`, `AGENT-fleet-phase2-packaging-phase3-transport.md`, `AGENT-fleet-phase2-enrollment.md`, `node_agent/README.md` and `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`.

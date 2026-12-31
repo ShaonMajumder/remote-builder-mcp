@@ -707,6 +707,9 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 
 **Phase 4C — Controlled remote execution (pending)**
 - Add signed job envelopes, explicit node targeting, execution grants, timeout, cancellation, bounded output and audit correlation. Never bypass the main coordinator's workspace approval or write-lock checks.
+- Do not execute remote shell commands as the Node Agent's LocalSystem service identity. Before enabling command execution, implement a dedicated non-administrator execution identity with restricted token/privilege handling, ACL-scoped workspace access, process-tree/job-object containment, environment-secret minimization and reliable cancellation.
+- Treat a workspace approval as file access only; command execution requires a separate explicit execution grant and a fresh write-lock check at dispatch.
+- Add security acceptance tests proving a worker command cannot write outside its granted workspace, access coordinator/service secrets, survive cancellation, or execute after grant expiry/revocation.
 
 **Phase 4D — GPU workload orchestration (pending)**
 - Add GPU capacity-aware routing, ComfyUI submission/progress/cancellation and bounded artifact retrieval.

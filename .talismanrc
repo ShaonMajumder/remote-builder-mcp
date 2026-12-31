@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 80804164706149c615c81bcfe696862308c4dae41e962de8cf5ebea899b618c1
+    checksum: 6a2c924cddeb72d4782632de91fb96aee58baed6f4a39a2de64db251d6026838
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -22,7 +22,7 @@ fileignoreconfig:
   - filename: node_agent/README.md
     checksum: 495f29e33a55d41721a4dfa82deb4113b943edbb432332d7b016b1d65c91a4b3
   - filename: FLEET_IMPLEMENTATION_STATUS.md
-    checksum: ade6f21aa515fb31ca6811f2ab659a1786f4c8e387258f8fca614e8b5797ec04
+    checksum: 613f27f720f1717c5b5a422978a4d7d8ab4891930a93a54b1b94720cb584874d
   - filename: tests/test_fleet_transport.py
     checksum: 06b8613f5d4e8bc9a7d8b80fc99addbca8476a2024848c0a582a3eed2dd47a23
   - filename: AGENT-fleet-phase2-packaging-phase3-transport.md
@@ -43,6 +43,8 @@ fileignoreconfig:
     checksum: d4fbb44132e02b2a53c0e3e5f0247d44c31e3881cbda26f8ec20b12ddbe01d4b
   - filename: node_agent/file_ops.py
     checksum: de40e4ec24be2cd1c2309e418ab391bc883e6e03764341f036a7edf016c0edc2
+  - filename: AGENT-fleet-phase4c-security-gate.md
+    checksum: dde26765c2072828698ede73c555233617b5a3b86934186ef53321d53650a2a6
   - filename: AGENT-fleet-phase4b-remote-file-ops.md
     checksum: 0487e3ceaaf658fde0f533790c723def810d5d99a1eeb57db9de910f72b9a846
   - filename: node_agent/file_dispatch.py
