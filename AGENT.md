@@ -177,7 +177,7 @@ Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the nex
 ### Changes
 - Added MCP tool `uninstall_fleet_node(node_id, confirmation)`; it requires exact `UNINSTALL`, revokes the worker and its credentials/grants/jobs/reservations first, then queues a durable remote-uninstall request.
 - Added `fleet_node_control_requests` to persist the remote-uninstall request. Each authenticated heartbeat re-offers a coordinator-signed `remote_uninstall` command bound to the node ID and current heartbeat nonce, so a lost response can be retried. The LAN and HTTPS-relay paths share the same signed acknowledgement.
-- Worker validates the coordinator-signed command, cancels active AppContainer/ComfyUI work, persists revoked state, stages the cleanup helper outside the application directory and exits.
+- Worker validates the coordinator-signed command, cancels active AppContainer/ComfyUI work, persists revoked state, stages the cleanup helper in a dedicated ProgramData directory protected by SYSTEM/Administrators-only ACLs and exits.
 - Added `node_agent/remote_uninstall.ps1`: disables SCM recovery, stops/deletes the Windows service, waits for the worker process to exit, and removes Program Files, ProgramData and per-user LocalAppData agent state. Coordinator audit history remains on the main PC.
 - Bundled the helper in `RobistNodeSetup.exe` and installs it alongside the worker. Offline workers remain revoked and receive the command only after reconnecting; remote uninstall cannot reach a disconnected PC. The coordinator tracks command sends, not confirmed cleanup completion, because the worker has no credential after identity deletion.
 - Added `tests/test_remote_uninstall.py` for command queueing/signature delivery, worker-side validation, cancellation, helper staging and invalid target rejection.
@@ -188,7 +188,7 @@ Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the nex
 - Full unittest discovery: **86 passed, 1 skipped** (symlink creation unavailable).
 - Python compilation passed.
 - PowerShell parser validation passed for `remote_uninstall.ps1` and `build-fleet-agent.ps1`.
-- PyInstaller built `RobistNodeAgent.exe`, `RobistNodeSetup.exe`, and versioned update package. Setup archive inspection confirmed `remote_uninstall.ps1` is embedded.
+- PyInstaller built `RobistNodeAgent.exe`, `RobistNodeSetup.exe`, and `RobistNodeAgent-1.2.5-update.zip`. Setup archive inspection confirmed `remote_uninstall.ps1` is embedded. Remote-uninstall helper staging now applies explicit SYSTEM/Administrators-only ACLs to the staging directory and copied helper.
 - Build remains unsigned because no organization Authenticode certificate is configured. Physical execution of the cleanup helper and SCM teardown on a separately installed secondary PC remain unverified.
 
 ### Remaining Phase 5 / Phase 6 work

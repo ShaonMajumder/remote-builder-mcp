@@ -62,9 +62,19 @@ def _launch_remote_uninstall(command: dict, state_path: Path) -> None:
     request_id = str(command.get("request_id", ""))
     if not request_id or len(request_id) > 64 or any(ch not in "0123456789abcdef-" for ch in request_id.lower()):
         raise RuntimeError("Signed remote-uninstall request identifier is malformed.")
-    pending = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "Robist" / f"remote-uninstall-{request_id}.ps1"
-    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending_dir = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "Robist" / "RemoteUninstall"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["icacls", str(pending_dir), "/inheritance:r", "/grant:r",
+         "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"],
+        check=True, capture_output=True,
+    )
+    pending = pending_dir / f"remote-uninstall-{request_id}.ps1"
     shutil.copy2(helper, pending)
+    subprocess.run(
+        ["icacls", str(pending), "/inheritance:r", "/grant:r", "SYSTEM:F", "Administrators:F"],
+        check=True, capture_output=True,
+    )
     creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",

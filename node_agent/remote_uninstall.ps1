@@ -36,5 +36,6 @@ if (-not (Get-Process -Id $AgentPid -ErrorAction SilentlyContinue)) {
 
 # Delete this staged helper after this PowerShell process exits.
 $scriptPath = $PSCommandPath
-$deleteCommand = 'timeout /t 3 /nobreak >nul & del /f /q "' + $scriptPath + '"'
+$scriptDirectory = Split-Path -Parent $scriptPath
+$deleteCommand = 'timeout /t 3 /nobreak >nul & del /f /q "' + $scriptPath + '" & rmdir /q "' + $scriptDirectory + '"'
 Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $deleteCommand) -WindowStyle Hidden

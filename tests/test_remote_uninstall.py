@@ -140,11 +140,14 @@ class RemoteUninstallWorkerTests(unittest.TestCase):
             (app / "remote_uninstall.ps1").write_text("Write-Output 'cleanup'", encoding="utf-8")
             request_id = str(uuid.uuid4())
             with patch.dict("os.environ", {"ProgramFiles": str(program_files), "PROGRAMDATA": str(program_data)}):
-                with patch("node_agent.agent.subprocess.Popen") as popen:
+                with patch("node_agent.agent.subprocess.Popen") as popen, patch("node_agent.agent.subprocess.run") as run:
                     _launch_remote_uninstall({"request_id": request_id}, root / "state")
-            staged = program_data / "Robist" / f"remote-uninstall-{request_id}.ps1"
+            staged = program_data / "Robist" / "RemoteUninstall" / f"remote-uninstall-{request_id}.ps1"
             self.assertTrue(staged.is_file())
             self.assertEqual(staged.read_text(encoding="utf-8"), "Write-Output 'cleanup'")
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("SYSTEM:(OI)(CI)F", run.call_args_list[0].args[0])
+            self.assertIn("SYSTEM:F", run.call_args_list[1].args[0])
             args = popen.call_args.args[0]
             self.assertEqual(args[0], "powershell.exe")
             self.assertEqual(args[-1], request_id)
