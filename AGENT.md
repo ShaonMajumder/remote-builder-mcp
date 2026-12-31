@@ -122,7 +122,8 @@ Continue Phase 5 identity lifecycle work from `docs/MULTI_NODE_FLEET_ARCHITECTUR
 - Focused identity lifecycle tests: **5 passed**.
 - Full unittest discovery: **94 passed, 1 skipped** (symlink creation unavailable).
 - Python compilation passed for `node_agent/enroll.py` and `tests/test_node_identity_lifecycle.py`.
-- `git diff --check` passed. Talisman pre-commit scan and commit checks are pending.
+- `git diff --check` and the Talisman pre-commit scan passed.
+- Committed as `1991fb5` (`fix(fleet): fail closed on damaged worker identity`).
 
 ### Remaining Phase 5 / Phase 6 work
 - Implement coordinated device-key rotation with old-key proof, pending-key certificate staging and promotion only after new-key proof.
