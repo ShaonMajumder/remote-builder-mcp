@@ -294,5 +294,121 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
         self.assertEqual(execution_stored["result"]["stdout"], "tls-execution-ok")
 
 
+    def test_tls13_transport_performs_pending_device_key_promotion(self):
+        invitation = fleet_security.create_invitation(
+            self.db, self.identity_dir, coordinator_url="https://main.example"
+        )
+        old_key = Ed25519PrivateKey.generate()
+        old_public_pem = old_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode("ascii")
+        node_id = str(uuid.uuid4())
+        enrollment_proof = base64.b64encode(old_key.sign(
+            f"{invitation['invitation_id']}:{invitation['payload']['challenge_nonce']}".encode()
+        )).decode("ascii")
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, old_public_pem, enrollment_proof, "ROTATION-TLS-WORKER", "Windows",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, f"rotation-tls-{node_id[:8]}")
+        provision = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )
+        old_cert_pem = provision["envelope"]["certificate_pem"]
+        ca_pem = provision["envelope"]["node_ca_certificate_pem"]
+        rotation = fleet_security.request_device_key_rotation(self.db, node_id)
+
+        def exchange(worker_key, cert_pem, message, path_label):
+            server_context = fleet_transport._server_context(self.db, self.identity_dir)
+            client_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=ca_pem)
+            client_context.minimum_version = ssl.TLSVersion.TLSv1_3
+            client_context.maximum_version = ssl.TLSVersion.TLSv1_3
+            client_context.check_hostname = False
+            with tempfile.TemporaryDirectory() as files:
+                cert_path = Path(files) / "worker.pem"
+                key_path = Path(files) / "worker-key.pem"
+                cert_path.write_text(cert_pem, encoding="ascii")
+                key_path.write_bytes(worker_key.private_bytes(
+                    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+                ))
+                client_context.load_cert_chain(str(cert_path), str(key_path))
+                listener = socket.socket()
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                port = listener.getsockname()[1]
+                observed = {}
+                def serve():
+                    try:
+                        raw, _ = listener.accept()
+                        fleet_transport._serve_client(raw, server_context, self.db, self.identity_dir)
+                    except Exception as exc:
+                        observed["error"] = repr(exc)
+                    finally:
+                        listener.close()
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                now = int(time.time())
+                nonce = secrets.token_hex(24)
+                signed_message = {
+                    "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+                    "timestamp": now, "nonce": nonce, **message,
+                }
+                signature = base64.b64encode(worker_key.sign(fleet_security._canonical(signed_message))).decode("ascii")
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                    with client_context.wrap_socket(raw, server_hostname="localhost") as client:
+                        self.assertEqual(client.version(), "TLSv1.3")
+                        payload = {"timestamp": now, "nonce": nonce, "signature_b64": signature, **message}
+                        client.sendall(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+                        response = json.loads(client.makefile("rb").readline(16385).decode("utf-8"))
+                thread.join(timeout=5)
+                self.assertNotIn("error", observed, f"{path_label}: {observed.get('error')}")
+                return response
+
+        first = exchange(old_key, old_cert_pem, {}, "challenge")
+        with fleet_security._db(self.db) as conn:
+            last_seen_before_promotion = conn.execute(
+                "SELECT last_seen_at FROM fleet_nodes WHERE node_id=?", (node_id,)
+            ).fetchone()["last_seen_at"]
+        challenge = first["signed_response"]["device_key_rotation_request"]
+        new_key = Ed25519PrivateKey.generate()
+        old_raw = old_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        new_raw = new_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        old_fp = __import__("hashlib").sha256(old_raw).hexdigest()
+        new_fp = __import__("hashlib").sha256(new_raw).hexdigest()
+        transcript = {
+            "protocol": "robist-device-key-rotation-proof-v1", "node_id": node_id,
+            "rotation_id": rotation["rotation_id"], "challenge": challenge["challenge"],
+            "old_fingerprint": old_fp, "new_fingerprint": new_fp,
+        }
+        new_public_pem = new_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode("ascii")
+        dual_proof = {
+            "rotation_id": rotation["rotation_id"], "new_public_key_pem": new_public_pem,
+            "old_signature_b64": base64.b64encode(old_key.sign(fleet_security._canonical(transcript))).decode("ascii"),
+            "new_signature_b64": base64.b64encode(new_key.sign(fleet_security._canonical(transcript))).decode("ascii"),
+        }
+        second = exchange(old_key, old_cert_pem, {"device_key_rotation_proof": dual_proof}, "dual-proof")
+        pending_envelope = second["signed_response"]["device_key_rotation_certificate"]
+        third = exchange(
+            new_key, pending_envelope["certificate_pem"],
+            {"device_key_rotation_commit": {"rotation_id": rotation["rotation_id"]}},
+            "pending-key-proof",
+        )
+        self.assertEqual(
+            third["signed_response"]["device_key_rotation_committed"]["rotation_id"],
+            rotation["rotation_id"],
+        )
+        stored = fleet_security.fleet.get_node(self.db, node_id)
+        self.assertEqual(stored["status"], "online")
+        self.assertEqual(stored["last_seen_at"], last_seen_before_promotion)
+        with fleet_security._db(self.db) as conn:
+            registered = conn.execute(
+                "SELECT public_key_pem FROM fleet_node_public_keys WHERE node_id=?", (node_id,)
+            ).fetchone()["public_key_pem"]
+        self.assertEqual(registered, new_public_pem)
+
+
+
 if __name__ == "__main__":
     unittest.main()

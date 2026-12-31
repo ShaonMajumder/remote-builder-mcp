@@ -308,3 +308,28 @@ Review `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` against the current implementatio
 
 ### Commit
 - Pending diff review and commit.
+
+## 2026-12-31 — Coordinated worker device-key rotation
+
+### Request
+Check `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` against the implementation, finish outstanding coordinated worker device-key rotation, preserve signed revocation drain behavior, complete security verification, update the architecture document and commit the implementation.
+
+### Changes
+- Implemented coordinator-owned, expiring single-use rotation requests and persistent lifecycle records in `fleet_device_key_rotations`; added pending public-key/certificate metadata to `fleet_node_credentials` with migration support.
+- Added MCP operations `request_fleet_device_key_rotation`, `get_fleet_device_key_rotation_status` and `cancel_fleet_device_key_rotation`, with explicit destructive-action confirmations.
+- Added old/new Ed25519 dual proof bound to node, rotation, challenge and both key fingerprints. The coordinator issues a pending certificate under the existing Node CA but retains the active identity until a new-key proof-only heartbeat succeeds.
+- Added worker-side pending Ed25519 identity generation, DPAPI protection, certificate-chain/SAN/EKU/key/serial/validity verification, staged persistence, restart recovery and atomic local promotion after the coordinator-signed commit acknowledgement.
+- Made coordinator promotion transactional and commit retries idempotent after a lost acknowledgement. LAN mTLS and HTTPS relay use the same signed state machine; rotation control heartbeats do not accept telemetry, results or task dispatch.
+- Added cancellation, expiry and pending-DPAPI recovery behavior. A worker that cannot load the staged DPAPI key falls back to the still-active identity and sends a signed abort; private keys remain worker-local.
+- Fixed revoked-during-rotation handling: revocation cancels active rotation state, suppresses proof/abort/commit processing, and still returns the coordinator-signed drain/uninstall command to the authenticated worker. No pending identity can be promoted after revocation.
+- Hardened rotation eligibility: certificate renewal must not be pending, active certificate must have more than 30 days remaining, and worker-side staged certificate/commit-window validity is bounded. Rotation control messages are rejected if mixed with telemetry, results, active-job identifiers or update/version metadata.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` to mark device-key rotation implemented and separate remaining Node CA rollover, damaged-DPAPI recovery, dashboard diagnostics and physical acceptance.
+
+### Verification
+- Python compilation passed for `fleet_security.py`, `fleet_transport.py`, `server.py`, `node_agent/agent.py`, `test_fleet_security.py` and `test_fleet_transport.py`.
+- Full unittest discovery: **102 passed, 1 skipped** (symlink creation unavailable).
+- Coverage includes dual proof/tamper rejection, certificate binding, fresh-certificate/no-pending-renewal eligibility, old-key retention until commit, idempotent commit retry, LAN TLS 1.3 promotion, relay lifecycle, expiry/cancellation, pending-DPAPI failure, proof-only control enforcement and signed drain delivery during revocation.
+- Physical installed-worker LAN/relay acceptance, production Authenticode signing, Node CA rollover and independent security review remain release gates.
+
+### Commit
+- Committed as `feat(fleet): coordinate worker device-key rotation`; not pushed.

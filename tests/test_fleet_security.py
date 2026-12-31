@@ -13,6 +13,8 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from node_agent.agent import _accept_certificate_renewal
+from node_agent import agent as worker_agent
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -114,7 +116,7 @@ class FleetSecurityTests(unittest.TestCase):
             self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
             node_id, public_pem, proof, "GPU-PC", "Windows 11",
         )
-        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, f"gpu-node-{node_id[:8]}")
         cert = fleet_security.get_enrollment_provisioning(
             self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
         )["envelope"]["certificate_pem"]
@@ -336,11 +338,11 @@ class FleetCertificateRenewalTests(unittest.TestCase):
             self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
             node_id, public_pem, proof, "GPU-PC", "Windows 11",
         )
-        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, f"gpu-node-{node_id[:8]}")
         provisioning = fleet_security.get_enrollment_provisioning(
             self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
         )
-        state_dir = self.identity_dir.parent / "worker-state"
+        state_dir = self.identity_dir.parent / f"worker-state-{node_id}"
         state_dir.mkdir()
         state_dir.joinpath("node-ca-certificate.pem").write_text(
             provisioning["envelope"]["node_ca_certificate_pem"], encoding="ascii"
@@ -553,6 +555,7 @@ class FleetCertificateRenewalTests(unittest.TestCase):
         self.assertTrue({
             "pending_certificate_pem", "pending_serial_number",
             "pending_issued_at", "pending_expires_at",
+            "pending_public_key_pem", "pending_rotation_id",
         }.issubset(columns))
 
     def test_proactive_renewal_waits_until_worker_has_no_active_job(self):
@@ -598,6 +601,324 @@ class FleetCertificateRenewalTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(RuntimeError, "not bound"):
             _accept_certificate_renewal(signed, node_id, key, state_dir)
+
+
+    def _rotation_proof(self, old_key, new_key, node_id, request):
+        old_raw = old_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        new_raw = new_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        old_fp = __import__("hashlib").sha256(old_raw).hexdigest()
+        new_fp = __import__("hashlib").sha256(new_raw).hexdigest()
+        transcript = {
+            "protocol": "robist-device-key-rotation-proof-v1",
+            "node_id": node_id,
+            "rotation_id": request["rotation_id"],
+            "challenge": request["challenge"],
+            "old_fingerprint": old_fp,
+            "new_fingerprint": new_fp,
+        }
+        new_pem = new_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode("ascii")
+        return {
+            "rotation_id": request["rotation_id"],
+            "new_public_key_pem": new_pem,
+            "old_signature_b64": base64.b64encode(old_key.sign(fleet_security._canonical(transcript))).decode("ascii"),
+            "new_signature_b64": base64.b64encode(new_key.sign(fleet_security._canonical(transcript))).decode("ascii"),
+        }
+
+    def test_coordinated_device_key_rotation_full_cycle_lan_and_relay(self):
+        for connection_path in ("lan", "relay"):
+            with self.subTest(connection_path=connection_path):
+                old_key, node_id, old_cert_pem, state_dir = self._approved_worker()
+                old_raw = old_key.private_bytes(
+                    serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+                )
+                old_key_blob = b"DPAPI:" + old_raw
+                (state_dir / "device-key.dpapi").write_bytes(old_key_blob)
+                old_cert_file = (state_dir / "worker-certificate.pem").read_bytes()
+                requested = fleet_security.request_device_key_rotation(self.db, node_id)
+                self.assertEqual(requested["status"], "requested")
+                offered = self._heartbeat(old_key, node_id, old_cert_pem, connection_path)
+                signed_offer = offered["signed_response"]
+                self.assertEqual(signed_offer["device_key_rotation_request"]["rotation_id"], requested["rotation_id"])
+                new_key = Ed25519PrivateKey.generate()
+                proof = self._rotation_proof(old_key, new_key, node_id, signed_offer["device_key_rotation_request"])
+
+                # Exercise the actual worker DPAPI-pending-key and proof-generation path.
+                def fake_dpapi(raw, protect):
+                    return b"DPAPI:" + raw if protect else raw.removeprefix(b"DPAPI:")
+                with patch("node_agent.enroll._dpapi", side_effect=fake_dpapi):
+                    worker_agent._accept_device_key_rotation_request(signed_offer, node_id, old_key, state_dir)
+                    worker_proof = worker_agent._device_key_rotation_heartbeat_fields(state_dir, node_id, old_key)
+                    self.assertIn("device_key_rotation_proof", worker_proof)
+                    # Proofs are derived from the worker's protected pending key, not a caller-supplied key.
+                    proof = worker_proof["device_key_rotation_proof"]
+
+                    staged = self._heartbeat(
+                        old_key, node_id, old_cert_pem, connection_path,
+                        device_key_rotation_proof=proof,
+                    )
+                    staged_signed = staged["signed_response"]
+                    envelope = staged_signed["device_key_rotation_certificate"]
+                    coordinator = fleet_security.ensure_identity(self.db, self.identity_dir)["identity_key"].public_key()
+                    coordinator.verify(
+                        base64.b64decode(staged["coordinator_signature_b64"], validate=True),
+                        fleet_security._canonical(staged_signed),
+                    )
+                    worker_agent._accept_device_key_rotation_certificate(staged_signed, node_id, state_dir)
+                    self.assertEqual((state_dir / "device-key.dpapi").read_bytes(), old_key_blob)
+                    self.assertEqual((state_dir / "worker-certificate.pem").read_bytes(), old_cert_file)
+                    state, pending_key, pending_cert, _, _ = worker_agent._load_identity(state_dir)
+                    self.assertEqual(state["node_id"], node_id)
+                    self.assertNotEqual(
+                        pending_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                        old_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                    )
+                    self.assertEqual(
+                        pending_cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                        pending_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                    )
+                    pending_cert_pem = pending_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+                    commit_fields = worker_agent._device_key_rotation_heartbeat_fields(state_dir, node_id, pending_key)
+                    self.assertIn("device_key_rotation_commit", commit_fields)
+                    committed = self._heartbeat(
+                        pending_key, node_id, pending_cert_pem, connection_path, **commit_fields,
+                    )
+                    ack = committed["signed_response"]["device_key_rotation_committed"]
+                    self.assertEqual(ack["rotation_id"], requested["rotation_id"])
+                    worker_agent._promote_device_key_rotation(committed["signed_response"], node_id, state_dir)
+                    final_state, final_key, final_cert, _, _ = worker_agent._load_identity(state_dir)
+                    self.assertEqual(final_state["node_id"], node_id)
+                    self.assertEqual(
+                        final_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                        pending_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                    )
+                    self.assertEqual(
+                        final_cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                        pending_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                    )
+                with fleet_security._db(self.db) as conn:
+                    registry = conn.execute(
+                        "SELECT public_key_pem FROM fleet_node_public_keys WHERE node_id=?", (node_id,)
+                    ).fetchone()
+                    credential = conn.execute(
+                        "SELECT certificate_pem,pending_public_key_pem,pending_certificate_pem FROM fleet_node_credentials WHERE node_id=?",
+                        (node_id,),
+                    ).fetchone()
+                    rotation = conn.execute(
+                        "SELECT status,new_fingerprint FROM fleet_device_key_rotations WHERE node_id=? AND rotation_id=?",
+                        (node_id, requested["rotation_id"]),
+                    ).fetchone()
+                self.assertEqual(rotation["status"], "committed")
+                self.assertIsNone(credential["pending_public_key_pem"])
+                self.assertIsNone(credential["pending_certificate_pem"])
+                registered_public = __import__("cryptography.hazmat.primitives.serialization", fromlist=["load_pem_public_key"]).load_pem_public_key(
+                    registry["public_key_pem"].encode("ascii")
+                )
+                self.assertEqual(
+                    rotation["new_fingerprint"],
+                    __import__("hashlib").sha256(registered_public.public_bytes(
+                        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+                    )).hexdigest(),
+                )
+                # A lost commit acknowledgement is retry-safe; the coordinator re-acks
+                # the already promoted identity without accepting telemetry or work.
+                retry_fields = {"device_key_rotation_commit": {"rotation_id": requested["rotation_id"]}}
+                retry = self._heartbeat(final_key, node_id, credential["certificate_pem"], connection_path, **retry_fields)
+                self.assertEqual(retry["signed_response"]["device_key_rotation_committed"]["rotation_id"], requested["rotation_id"])
+                with self.assertRaises(fleet_security.FleetSecurityError):
+                    self._heartbeat(old_key, node_id, old_cert_pem, connection_path)
+
+    def test_device_key_rotation_requires_fresh_certificate_and_no_pending_renewal(self):
+        _, node_id, _, _ = self._approved_worker()
+        with fleet_security._db(self.db) as conn:
+            conn.execute(
+                "UPDATE fleet_node_credentials SET expires_at=? WHERE node_id=?",
+                (int(time.time()) + 29 * 86400, node_id),
+            )
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "Renew the worker certificate"):
+            fleet_security.request_device_key_rotation(self.db, node_id)
+
+        with fleet_security._db(self.db) as conn:
+            conn.execute(
+                "UPDATE fleet_node_credentials SET expires_at=?,pending_certificate_pem=?,"
+                "pending_expires_at=?,pending_rotation_id=NULL WHERE node_id=?",
+                (int(time.time()) + 90 * 86400, "pending-renewal-certificate", int(time.time()) + 180 * 86400, node_id),
+            )
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "pending certificate renewal"):
+            fleet_security.request_device_key_rotation(self.db, node_id)
+
+    def test_device_key_rotation_rejects_tampered_dual_proof_and_preserves_old_key(self):
+        old_key, node_id, old_cert, _ = self._approved_worker()
+        requested = fleet_security.request_device_key_rotation(self.db, node_id)
+        offered = self._heartbeat(old_key, node_id, old_cert, "relay")["signed_response"]
+        new_key = Ed25519PrivateKey.generate()
+        proof = self._rotation_proof(old_key, new_key, node_id, offered["device_key_rotation_request"])
+        proof["new_signature_b64"] = base64.b64encode(b"tampered").decode("ascii")
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "dual proof"):
+            self._heartbeat(old_key, node_id, old_cert, "relay", device_key_rotation_proof=proof)
+        valid_proof = self._rotation_proof(
+            old_key, new_key, node_id, offered["device_key_rotation_request"]
+        )
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "proof-only"):
+            self._heartbeat(
+                old_key, node_id, old_cert, "relay",
+                device_key_rotation_proof=valid_proof, agent_version="1.2.3",
+            )
+        with fleet_security._db(self.db) as conn:
+            current = conn.execute(
+                "SELECT public_key_pem,pending_public_key_pem FROM fleet_node_public_keys JOIN fleet_node_credentials USING(node_id) WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+            status = conn.execute(
+                "SELECT status FROM fleet_device_key_rotations WHERE node_id=?", (node_id,)
+            ).fetchone()["status"]
+        self.assertEqual(current["public_key_pem"], old_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode("ascii"))
+        self.assertEqual(status, "requested")
+
+    def test_device_key_rotation_expiry_and_revocation_fail_closed(self):
+        old_key, node_id, old_cert, _ = self._approved_worker()
+        requested = fleet_security.request_device_key_rotation(self.db, node_id)
+        offered = self._heartbeat(old_key, node_id, old_cert, "relay")["signed_response"]
+        new_key = Ed25519PrivateKey.generate()
+        proof = self._rotation_proof(old_key, new_key, node_id, offered["device_key_rotation_request"])
+        with fleet_security._db(self.db) as conn:
+            conn.execute(
+                "UPDATE fleet_device_key_rotations SET expires_at=? WHERE rotation_id=?",
+                (int(time.time()) - 1, requested["rotation_id"]),
+            )
+        expired = self._heartbeat(old_key, node_id, old_cert, "relay", device_key_rotation_proof=proof)
+        self.assertIn("device_key_rotation_cancelled", expired["signed_response"])
+        self.assertEqual(
+            fleet_security.get_device_key_rotation_status(self.db, node_id)["status"], "expired"
+        )
+        fleet_security.cancel_device_key_rotation(self.db, node_id, requested["rotation_id"])
+        next_request = fleet_security.request_device_key_rotation(self.db, node_id)
+        self.assertEqual(next_request["status"], "requested")
+        fleet_security.revoke_node(self.db, node_id)
+        with fleet_security._db(self.db) as conn:
+            challenge = conn.execute(
+                "SELECT challenge FROM fleet_device_key_rotations WHERE rotation_id=?",
+                (next_request["rotation_id"],),
+            ).fetchone()["challenge"]
+        new_key2 = Ed25519PrivateKey.generate()
+        proof2 = self._rotation_proof(old_key, new_key2, node_id, {
+            "rotation_id": next_request["rotation_id"], "challenge": challenge,
+        })
+        revoked = self._heartbeat(
+            old_key, node_id, old_cert, "relay", device_key_rotation_proof=proof2
+        )
+        signed = revoked["signed_response"]
+        self.assertEqual(signed["status"], "revoked")
+        self.assertEqual(signed["control_command"]["type"], "drain")
+        coordinator_key = fleet_security.ensure_identity(self.db, self.identity_dir)["identity_key"].public_key()
+        coordinator_key.verify(
+            base64.b64decode(revoked["coordinator_signature_b64"], validate=True),
+            fleet_security._canonical(signed),
+        )
+        self.assertEqual(
+            fleet_security.get_device_key_rotation_status(self.db, node_id)["status"],
+            "cancelled",
+        )
+        with fleet_security._db(self.db) as conn:
+            credential = conn.execute(
+                "SELECT public_key_pem FROM fleet_node_public_keys WHERE node_id=?", (node_id,)
+            ).fetchone()
+            self.assertEqual(
+                credential["public_key_pem"],
+                old_key.public_key().public_bytes(
+                    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+                ).decode("ascii"),
+            )
+
+    def test_staged_dpapi_failure_falls_back_to_old_identity_and_recovers(self):
+        old_key, node_id, old_cert, state_dir = self._approved_worker()
+        old_raw = old_key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        old_key_blob = b"DPAPI:" + old_raw
+        (state_dir / "device-key.dpapi").write_bytes(old_key_blob)
+        old_cert_file = (state_dir / "worker-certificate.pem").read_bytes()
+        requested = fleet_security.request_device_key_rotation(self.db, node_id)
+        offered = self._heartbeat(old_key, node_id, old_cert, "relay")["signed_response"]
+
+        def fake_dpapi(raw, protect):
+            if protect:
+                return b"DPAPI:" + raw
+            if raw.startswith(b"DPAPI:"):
+                return raw.removeprefix(b"DPAPI:")
+            raise RuntimeError("pending DPAPI blob damaged")
+
+        with patch("node_agent.enroll._dpapi", side_effect=fake_dpapi):
+            worker_agent._accept_device_key_rotation_request(offered, node_id, old_key, state_dir)
+            proof_fields = worker_agent._device_key_rotation_heartbeat_fields(state_dir, node_id, old_key)
+            staged = self._heartbeat(
+                old_key, node_id, old_cert, "relay", **proof_fields,
+            )
+            worker_agent._accept_device_key_rotation_certificate(staged["signed_response"], node_id, state_dir)
+            (state_dir / "device-key.pending.dpapi").write_bytes(b"corrupted-pending-dpapi")
+            # Startup falls back to the active pair, never to a generated replacement.
+            state, fallback_key, fallback_cert, _, _ = worker_agent._load_identity(state_dir)
+            self.assertEqual(state["node_id"], node_id)
+            self.assertEqual(
+                fallback_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+                old_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+            )
+            self.assertEqual(
+                fallback_cert.public_bytes(serialization.Encoding.DER),
+                x509.load_pem_x509_certificate(old_cert_file).public_bytes(serialization.Encoding.DER),
+            )
+            abort_fields = worker_agent._device_key_rotation_heartbeat_fields(state_dir, node_id, fallback_key)
+            self.assertIn("device_key_rotation_abort", abort_fields)
+            cancelled = self._heartbeat(fallback_key, node_id, old_cert, "relay", **abort_fields)
+            worker_agent._discard_device_key_rotation(cancelled["signed_response"], node_id, state_dir)
+            # Reconnect on the old pair retires the cancelled coordinator-side staged cert.
+            self._heartbeat(old_key, node_id, old_cert, "relay")
+            with fleet_security._db(self.db) as conn:
+                credential = conn.execute(
+                    "SELECT pending_certificate_pem,pending_public_key_pem FROM fleet_node_credentials WHERE node_id=?",
+                    (node_id,),
+                ).fetchone()
+            self.assertIsNone(credential["pending_certificate_pem"])
+            self.assertIsNone(credential["pending_public_key_pem"])
+            self.assertEqual((state_dir / "device-key.dpapi").read_bytes(), old_key_blob)
+            self.assertEqual((state_dir / "worker-certificate.pem").read_bytes(), old_cert_file)
+            new_request = fleet_security.request_device_key_rotation(self.db, node_id)
+            new_offer = self._heartbeat(old_key, node_id, old_cert, "relay")["signed_response"]
+            self.assertEqual(new_offer["device_key_rotation_request"]["rotation_id"], new_request["rotation_id"])
+
+    def test_worker_pending_dpapi_failure_does_not_replace_active_identity(self):
+        old_key, node_id, old_cert, state_dir = self._approved_worker()
+        requested = fleet_security.request_device_key_rotation(self.db, node_id)
+        offered = self._heartbeat(old_key, node_id, old_cert, "relay")["signed_response"]
+        old_raw = old_key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        active_key_blob = b"DPAPI:" + old_raw
+        (state_dir / "device-key.dpapi").write_bytes(active_key_blob)
+        def fake_dpapi(raw, protect):
+            return b"DPAPI:" + raw if protect else raw.removeprefix(b"DPAPI:")
+        with patch("node_agent.enroll._dpapi", side_effect=fake_dpapi):
+            worker_agent._accept_device_key_rotation_request(offered, node_id, old_key, state_dir)
+            active_before = (state_dir / "worker-certificate.pem").read_bytes()
+            with patch("node_agent.enroll._dpapi", side_effect=RuntimeError("DPAPI failure")):
+                abort_fields = worker_agent._device_key_rotation_heartbeat_fields(state_dir, node_id, old_key)
+            self.assertIn("device_key_rotation_abort", abort_fields)
+            self.assertEqual((state_dir / "worker-certificate.pem").read_bytes(), active_before)
+            self.assertEqual((state_dir / "device-key.dpapi").read_bytes(), active_key_blob)
+            self.assertTrue((state_dir / "device-key.pending.dpapi").exists())
+            cancelled = self._heartbeat(old_key, node_id, old_cert, "relay", **abort_fields)
+            self.assertIn("device_key_rotation_cancelled", cancelled["signed_response"])
+            worker_agent._discard_device_key_rotation(cancelled["signed_response"], node_id, state_dir)
+            self.assertFalse((state_dir / "device-key.pending.dpapi").exists())
+            self.assertFalse((state_dir / "device-key-rotation.json").exists())
+            self.assertEqual((state_dir / "device-key.dpapi").read_bytes(), active_key_blob)
+            self.assertEqual(
+                fleet_security.get_device_key_rotation_status(self.db, node_id)["status"], "cancelled"
+            )
+
 
 
 if __name__ == "__main__":

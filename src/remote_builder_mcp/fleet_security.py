@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -184,8 +185,25 @@ def ensure_security_schema(db_path: Path) -> None:
                 pending_serial_number TEXT,
                 pending_issued_at INTEGER,
                 pending_expires_at INTEGER,
+                pending_public_key_pem TEXT,
+                pending_rotation_id TEXT,
                 FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS fleet_device_key_rotations (
+                rotation_id TEXT PRIMARY KEY,
+                node_id TEXT NOT NULL,
+                challenge TEXT NOT NULL,
+                requested_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                old_fingerprint TEXT NOT NULL,
+                new_fingerprint TEXT,
+                certificate_serial TEXT,
+                committed_at INTEGER,
+                FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_fleet_device_rotation_node
+                ON fleet_device_key_rotations(node_id, requested_at);
             CREATE TABLE IF NOT EXISTS fleet_heartbeat_nonces (
                 nonce TEXT PRIMARY KEY,
                 node_id TEXT NOT NULL,
@@ -209,6 +227,8 @@ def ensure_security_schema(db_path: Path) -> None:
             ("pending_serial_number", "TEXT"),
             ("pending_issued_at", "INTEGER"),
             ("pending_expires_at", "INTEGER"),
+            ("pending_public_key_pem", "TEXT"),
+            ("pending_rotation_id", "TEXT"),
         ):
             if column not in credential_columns:
                 conn.execute(f"ALTER TABLE fleet_node_credentials ADD COLUMN {column} {definition}")
@@ -705,6 +725,11 @@ def revoke_node(db_path: Path, node_id: str) -> dict[str, Any]:
             (now, target),
         )
         conn.execute(
+            """UPDATE fleet_device_key_rotations SET status='cancelled'
+               WHERE node_id=? AND status IN ('requested','proof_verified')""",
+            (target,),
+        )
+        conn.execute(
             "UPDATE fleet_remote_workspace_grants SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL",
             (now, target),
         )
@@ -904,6 +929,132 @@ def _validate_worker_telemetry(value: Any) -> dict[str, Any] | None:
     }
 
 
+
+def request_device_key_rotation(db_path: Path, node_id: str, lifetime_seconds: int = 86400) -> dict[str, Any]:
+    """Create an expiring, one-use coordinator challenge for an approved worker."""
+    ensure_security_schema(db_path)
+    now = int(time.time())
+    if not 300 <= int(lifetime_seconds) <= 7 * 86400:
+        raise FleetSecurityError("Device-key rotation lifetime must be between 5 minutes and 7 days.")
+    rotation_id = str(uuid.uuid4())
+    challenge = secrets.token_hex(32)
+    with _db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        node = conn.execute(
+            """SELECT n.status,n.trusted,n.revoked_at,k.public_key_pem,
+                      c.revoked_at AS credential_revoked,c.expires_at AS credential_expires,
+                      c.pending_certificate_pem,c.pending_rotation_id
+               FROM fleet_nodes n JOIN fleet_node_public_keys k ON k.node_id=n.node_id
+               JOIN fleet_node_credentials c ON c.node_id=n.node_id WHERE n.node_id=?""",
+            (node_id,),
+        ).fetchone()
+        if not node or node["status"] not in ("approved", "online", "offline") or not node["trusted"]:
+            raise FleetSecurityError("Only an approved worker can rotate its device key.")
+        if node["revoked_at"] is not None or node["credential_revoked"] is not None:
+            raise FleetSecurityError("A revoked worker cannot rotate its device key.")
+        if int(node["credential_expires"] or 0) <= now + 30 * 86400:
+            raise FleetSecurityError("Renew the worker certificate before requesting device-key rotation.")
+        if node["pending_certificate_pem"] and not node["pending_rotation_id"]:
+            raise FleetSecurityError("Complete or cancel the pending certificate renewal before rotating the device key.")
+        conn.execute(
+            """UPDATE fleet_device_key_rotations SET status='expired'
+               WHERE node_id=? AND status IN ('requested','proof_verified') AND expires_at<=?""",
+            (node_id, now),
+        )
+        active = conn.execute(
+            """SELECT rotation_id FROM fleet_device_key_rotations
+               WHERE node_id=? AND status IN ('requested','proof_verified','certificate_staged')
+               ORDER BY requested_at DESC LIMIT 1""",
+            (node_id,),
+        ).fetchone()
+        if active:
+            raise FleetSecurityError("A device-key rotation is already in progress.")
+        old_key = _load_public_key(str(node["public_key_pem"]))
+        old_raw = old_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        old_fp = hashlib.sha256(old_raw).hexdigest()
+        conn.execute(
+            """INSERT INTO fleet_device_key_rotations
+               (rotation_id,node_id,challenge,requested_at,expires_at,status,old_fingerprint)
+               VALUES(?,?,?,?,?,'requested',?)""",
+            (rotation_id, node_id, challenge, now, now + int(lifetime_seconds), old_fp),
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, node_id, "device_key_rotation_requested", f"rotation_id={rotation_id};expires_at={now + int(lifetime_seconds)}"),
+        )
+    return {"status": "requested", "node_id": node_id, "rotation_id": rotation_id, "expires_at": now + int(lifetime_seconds)}
+
+
+def cancel_device_key_rotation(db_path: Path, node_id: str, rotation_id: str) -> dict[str, Any]:
+    """Cancel an incomplete rotation without changing the active worker identity."""
+    ensure_security_schema(db_path)
+    now = int(time.time())
+    with _db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT status FROM fleet_device_key_rotations
+               WHERE node_id=? AND rotation_id=?""", (node_id, rotation_id)
+        ).fetchone()
+        if not row:
+            raise FleetSecurityError("Device-key rotation was not found.")
+        if row["status"] == "committed":
+            raise FleetSecurityError("A committed device-key rotation cannot be rolled back; revoke/re-pair if compromised.")
+        if row["status"] == "cancelled":
+            return {"status": "cancelled", "node_id": node_id, "rotation_id": rotation_id}
+        conn.execute(
+            """UPDATE fleet_device_key_rotations SET status='cancelled'
+               WHERE node_id=? AND rotation_id=? AND status!='committed'""", (node_id, rotation_id)
+        )
+        conn.execute(
+            "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+            (now, node_id, "device_key_rotation_cancelled", f"rotation_id={rotation_id}"),
+        )
+    return {"status": "cancelled", "node_id": node_id, "rotation_id": rotation_id}
+
+
+def get_device_key_rotation_status(db_path: Path, node_id: str) -> dict[str, Any]:
+    ensure_security_schema(db_path)
+    with _db(db_path) as conn:
+        row = conn.execute(
+            """SELECT rotation_id,status,requested_at,expires_at,new_fingerprint,certificate_serial,committed_at
+               FROM fleet_device_key_rotations WHERE node_id=? ORDER BY requested_at DESC LIMIT 1""",
+            (node_id,),
+        ).fetchone()
+    if not row:
+        return {"node_id": node_id, "status": "not_requested"}
+    return {"node_id": node_id, **dict(row)}
+
+
+def _issue_rotation_certificate(identity: dict[str, Any], node_id: str, public_key: Ed25519PublicKey, now: int) -> tuple[str, str, int]:
+    now_dt = datetime.fromtimestamp(now, timezone.utc)
+    expiry_dt = now_dt + timedelta(days=90)
+    ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Node {node_id}")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_dt - timedelta(minutes=5))
+        .not_valid_after(expiry_dt)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(identity["node_ca_key"].public_key()), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"urn:robist:node:{node_id}")]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+        .sign(identity["node_ca_key"], algorithm=None)
+    )
+    return cert.public_bytes(serialization.Encoding.PEM).decode("ascii"), format(cert.serial_number, "x"), int(expiry_dt.timestamp())
+
+
+def _rotation_response(identity: dict[str, Any], node_id: str, nonce: str, now: int, connection_path: str, **fields: Any) -> dict[str, Any]:
+    signed = {
+        "protocol": "robist-fleet-heartbeat-ack-v1", "node_id": node_id, "nonce": nonce,
+        "timestamp": now, "status": "approved", "connection_path": connection_path,
+        "file_task": None, "execution_task": None, "comfyui_task": None, **fields,
+    }
+    return {"signed_response": signed, "coordinator_signature_b64": base64.b64encode(identity["identity_key"].sign(_canonical(signed))).decode("ascii")}
+
+
 def verify_worker_heartbeat(
     db_path: Path,
     identity_dir: Path,
@@ -922,6 +1073,9 @@ def verify_worker_heartbeat(
     comfyui_progress: dict[str, Any] | None = None,
     agent_version: str | None = None,
     update_failed_release_id: str | None = None,
+    device_key_rotation_proof: dict[str, Any] | None = None,
+    device_key_rotation_commit: dict[str, Any] | None = None,
+    device_key_rotation_abort: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Authenticate worker heartbeat, telemetry and signed task results."""
     now = int(time.time())
@@ -981,6 +1135,18 @@ def verify_worker_heartbeat(
             if not isinstance(update_failed_release_id, str) or not update_failed_release_id.startswith("far_") or len(update_failed_release_id) > 80:
                 raise FleetSecurityError("Update failure release identifier is malformed.")
             message["update_failed_release_id"] = update_failed_release_id
+        if device_key_rotation_proof is not None:
+            if not isinstance(device_key_rotation_proof, dict):
+                raise FleetSecurityError("Device-key rotation proof is malformed.")
+            message["device_key_rotation_proof"] = device_key_rotation_proof
+        if device_key_rotation_commit is not None:
+            if not isinstance(device_key_rotation_commit, dict):
+                raise FleetSecurityError("Device-key rotation commit is malformed.")
+            message["device_key_rotation_commit"] = device_key_rotation_commit
+        if device_key_rotation_abort is not None:
+            if not isinstance(device_key_rotation_abort, dict):
+                raise FleetSecurityError("Device-key rotation abort is malformed.")
+            message["device_key_rotation_abort"] = device_key_rotation_abort
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -992,7 +1158,8 @@ def verify_worker_heartbeat(
         node = conn.execute(
             """SELECT n.*,c.certificate_pem,c.serial_number,c.expires_at AS credential_expires,
                       c.revoked_at AS credential_revoked,c.pending_certificate_pem,
-                      c.pending_serial_number,c.pending_issued_at,c.pending_expires_at,k.public_key_pem
+                      c.pending_serial_number,c.pending_issued_at,c.pending_expires_at,
+                      c.pending_public_key_pem,c.pending_rotation_id,k.public_key_pem
                FROM fleet_nodes n
                JOIN fleet_node_credentials c ON c.node_id=n.node_id
                JOIN fleet_node_public_keys k ON k.node_id=n.node_id
@@ -1013,11 +1180,15 @@ def verify_worker_heartbeat(
         )
         if not current_cert_matches and not pending_cert_matches:
             raise FleetSecurityError("Worker certificate does not match the coordinator registry.")
-        public_key = _load_public_key(str(node["public_key_pem"]))
+        current_public_key = _load_public_key(str(node["public_key_pem"]))
+        pending_public_key = _load_public_key(str(node["pending_public_key_pem"])) if node["pending_public_key_pem"] else None
         cert_public = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        registry_public = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        current_raw = current_public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        pending_raw = pending_public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw) if pending_public_key else None
+        registry_public = pending_raw if pending_cert_matches and pending_raw else current_raw
         if cert_public != registry_public:
             raise FleetSecurityError("Worker certificate public key does not match the approved device key.")
+        public_key = pending_public_key if pending_cert_matches and pending_public_key else current_public_key
         try:
             public_key.verify(signature, _canonical(message))
         except Exception as exc:
@@ -1028,8 +1199,231 @@ def verify_worker_heartbeat(
                 "INSERT INTO fleet_heartbeat_nonces(nonce,node_id,seen_at) VALUES(?,?,?)",
                 (nonce, node_id, now),
             )
+
         except sqlite3.IntegrityError as exc:
             raise FleetSecurityError("Replayed heartbeat nonce.") from exc
+
+        # Revocation takes precedence over every rotation control message. A worker
+        # that was revoked mid-rotation must receive the signed drain response, never
+        # a rotation acknowledgement or a promotion path.
+        revoked_identity = (
+            node["status"] == "revoked" or node["revoked_at"] is not None
+            or node["credential_revoked"] is not None
+        )
+        if revoked_identity:
+            device_key_rotation_abort = None
+            device_key_rotation_proof = None
+            device_key_rotation_commit = None
+
+        if not revoked_identity and any((
+            device_key_rotation_abort is not None,
+            device_key_rotation_proof is not None,
+            device_key_rotation_commit is not None,
+        )) and any((
+            telemetry is not None, file_result is not None, execution_result is not None,
+            active_execution_job_id is not None, comfyui_result is not None,
+            active_comfyui_job_id is not None, comfyui_progress is not None,
+            agent_version is not None, update_failed_release_id is not None,
+        )):
+            raise FleetSecurityError("Device-key rotation control heartbeats must be proof-only.")
+
+        # Device-key rotation is a proof-only control exchange. It is deliberately
+        # handled before telemetry ingestion, result acknowledgement or job dispatch.
+        if device_key_rotation_abort is not None:
+            rotation_id = str(device_key_rotation_abort.get("rotation_id", ""))
+            rotation = conn.execute(
+                "SELECT * FROM fleet_device_key_rotations WHERE node_id=? AND rotation_id=?",
+                (node_id, rotation_id),
+            ).fetchone()
+            if not rotation or rotation["status"] == "committed":
+                raise FleetSecurityError("Device-key rotation abort is unknown or too late to roll back.")
+            if not current_cert_matches or hashlib.sha256(current_raw).hexdigest() != str(rotation["old_fingerprint"]):
+                raise FleetSecurityError("Only the still-active old identity may abort a pending rotation.")
+            if rotation["status"] not in ("cancelled", "expired"):
+                conn.execute(
+                    "UPDATE fleet_device_key_rotations SET status='cancelled' WHERE node_id=? AND rotation_id=?",
+                    (node_id, rotation_id),
+                )
+                conn.execute(
+                    "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                    (now, node_id, "device_key_rotation_aborted_by_worker", f"rotation_id={rotation_id};reason={str(device_key_rotation_abort.get('reason',''))[:80]}"),
+                )
+            return _rotation_response(identity, node_id, nonce, now, connection_path,
+                device_key_rotation_cancelled={"rotation_id": rotation_id, "reason": "pending_identity_unavailable"})
+
+        if device_key_rotation_proof is not None:
+            proof = device_key_rotation_proof
+            rotation_id = str(proof.get("rotation_id", ""))
+            rotation = conn.execute(
+                "SELECT * FROM fleet_device_key_rotations WHERE node_id=? AND rotation_id=?",
+                (node_id, rotation_id),
+            ).fetchone()
+            if not rotation:
+                raise FleetSecurityError("Device-key rotation request is unknown.")
+            if rotation["status"] in ("cancelled", "expired"):
+                return _rotation_response(identity, node_id, nonce, now, connection_path,
+                    device_key_rotation_cancelled={"rotation_id": rotation_id, "reason": "request_cancelled_or_expired"})
+            if rotation["status"] in ("requested", "proof_verified") and int(rotation["expires_at"]) <= now:
+                conn.execute(
+                    "UPDATE fleet_device_key_rotations SET status='expired' WHERE node_id=? AND rotation_id=?",
+                    (node_id, rotation_id),
+                )
+                return _rotation_response(identity, node_id, nonce, now, connection_path,
+                    device_key_rotation_cancelled={"rotation_id": rotation_id, "reason": "rotation_expired"})
+            if rotation["status"] not in ("requested", "proof_verified"):
+                raise FleetSecurityError("Device-key rotation request is no longer active.")
+            if (node["revoked_at"] is not None or node["credential_revoked"] is not None
+                    or node["status"] not in ("approved", "online", "offline") or not node["trusted"]):
+                raise FleetSecurityError("Only a currently trusted, non-revoked worker can rotate device keys.")
+            if cert.not_valid_after_utc.timestamp() <= now:
+                raise FleetSecurityError("Renew the expired worker certificate before rotating its device key.")
+            old_fp = hashlib.sha256(current_raw).hexdigest()
+            if not hmac.compare_digest(old_fp, str(rotation["old_fingerprint"])):
+                raise FleetSecurityError("Device-key rotation old-key fingerprint is stale.")
+            try:
+                new_key = _load_public_key(str(proof["new_public_key_pem"]))
+                new_raw = new_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+                new_fp = hashlib.sha256(new_raw).hexdigest()
+                transcript = {
+                    "protocol": "robist-device-key-rotation-proof-v1",
+                    "node_id": node_id,
+                    "rotation_id": rotation_id,
+                    "challenge": str(rotation["challenge"]),
+                    "old_fingerprint": old_fp,
+                    "new_fingerprint": new_fp,
+                }
+                current_public_key.verify(
+                    base64.b64decode(str(proof["old_signature_b64"]), validate=True), _canonical(transcript)
+                )
+                new_key.verify(
+                    base64.b64decode(str(proof["new_signature_b64"]), validate=True), _canonical(transcript)
+                )
+            except Exception as exc:
+                raise FleetSecurityError("Device-key rotation dual proof failed.") from exc
+            if rotation["status"] == "proof_verified":
+                commit_expires_at = int(rotation["expires_at"])
+                pending_cert_pem = str(node["pending_certificate_pem"] or "")
+                pending_serial = str(node["pending_serial_number"] or "")
+                pending_expiry = int(node["pending_expires_at"] or 0)
+                if (not pending_cert_pem or node["pending_rotation_id"] != rotation_id
+                        or str(node["pending_public_key_pem"] or "") != str(proof["new_public_key_pem"])):
+                    raise FleetSecurityError("Staged device-key rotation does not match the repeated proof.")
+            else:
+                pending_cert_pem, pending_serial, pending_expiry = _issue_rotation_certificate(
+                    identity, node_id, new_key, now
+                )
+                conn.execute(
+                    """UPDATE fleet_node_credentials SET pending_certificate_pem=?,pending_serial_number=?,
+                       pending_issued_at=?,pending_expires_at=?,pending_public_key_pem=?,pending_rotation_id=?
+                       WHERE node_id=? AND revoked_at IS NULL""",
+                    (pending_cert_pem, pending_serial, now, pending_expiry, str(proof["new_public_key_pem"]), rotation_id, node_id),
+                )
+                commit_expires_at = now + 7 * 86400
+                conn.execute(
+                    """UPDATE fleet_device_key_rotations SET status='proof_verified',new_fingerprint=?,
+                       certificate_serial=?,expires_at=? WHERE node_id=? AND rotation_id=? AND status='requested'""",
+                    (new_fp, pending_serial, commit_expires_at, node_id, rotation_id),
+                )
+                conn.execute(
+                    "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                    (now, node_id, "device_key_rotation_dual_proof_verified", f"rotation_id={rotation_id};new_fingerprint={new_fp}"),
+                )
+            envelope = {
+                "protocol": "robist-device-key-rotation-certificate-v1",
+                "node_id": node_id,
+                "rotation_id": rotation_id,
+                "certificate_pem": pending_cert_pem,
+                "serial_number": pending_serial,
+                "expires_at": pending_expiry,
+                "new_fingerprint": new_fp,
+                "commit_expires_at": commit_expires_at,
+                "node_ca_certificate_pem": identity["node_ca_certificate_pem"],
+            }
+            return _rotation_response(identity, node_id, nonce, now, connection_path,
+                                      device_key_rotation_certificate=envelope)
+
+        if device_key_rotation_commit is not None:
+            rotation_id = str(device_key_rotation_commit.get("rotation_id", ""))
+            rotation = conn.execute(
+                "SELECT * FROM fleet_device_key_rotations WHERE node_id=? AND rotation_id=?",
+                (node_id, rotation_id),
+            ).fetchone()
+            if not rotation:
+                raise FleetSecurityError("Device-key rotation commit does not match a coordinator request.")
+            if rotation["status"] == "committed":
+                if hashlib.sha256(current_raw).hexdigest() != str(rotation["new_fingerprint"]):
+                    raise FleetSecurityError("Committed device-key rotation identity has changed.")
+                return _rotation_response(identity, node_id, nonce, now, connection_path,
+                    device_key_rotation_committed={"rotation_id": rotation_id, "new_fingerprint": rotation["new_fingerprint"]})
+            if rotation["status"] in ("cancelled", "expired"):
+                return _rotation_response(identity, node_id, nonce, now, connection_path,
+                    device_key_rotation_cancelled={"rotation_id": rotation_id, "reason": "rotation_cancelled_or_expired"})
+            if rotation["status"] == "proof_verified" and int(rotation["expires_at"]) <= now:
+                conn.execute(
+                    "UPDATE fleet_device_key_rotations SET status='expired' WHERE node_id=? AND rotation_id=?",
+                    (node_id, rotation_id),
+                )
+                return _rotation_response(identity, node_id, nonce, now, connection_path,
+                    device_key_rotation_cancelled={"rotation_id": rotation_id, "reason": "promotion_window_expired"})
+            if (rotation["status"] != "proof_verified" or not pending_cert_matches
+                    or node["pending_rotation_id"] != rotation_id or not pending_public_key):
+                raise FleetSecurityError("Device-key rotation is not ready for promotion.")
+            if node["revoked_at"] is not None or node["credential_revoked"] is not None:
+                raise FleetSecurityError("Revocation prevents device-key promotion.")
+            if (telemetry is not None or file_result is not None or execution_result is not None
+                    or comfyui_result is not None or comfyui_progress is not None
+                    or active_execution_job_id or active_comfyui_job_id or agent_version is not None
+                    or update_failed_release_id is not None):
+                raise FleetSecurityError("Device-key promotion heartbeat must be proof-only.")
+            conn.execute(
+                "UPDATE fleet_node_public_keys SET public_key_pem=? WHERE node_id=?",
+                (str(node["pending_public_key_pem"]), node_id),
+            )
+            conn.execute(
+                """UPDATE fleet_node_credentials SET certificate_pem=pending_certificate_pem,
+                   serial_number=pending_serial_number,issued_at=pending_issued_at,expires_at=pending_expires_at,
+                   pending_certificate_pem=NULL,pending_serial_number=NULL,pending_issued_at=NULL,
+                   pending_expires_at=NULL,pending_public_key_pem=NULL,pending_rotation_id=NULL
+                   WHERE node_id=? AND revoked_at IS NULL""", (node_id,)
+            )
+            conn.execute(
+                """UPDATE fleet_device_key_rotations SET status='committed',committed_at=?
+                   WHERE node_id=? AND rotation_id=? AND status='proof_verified'""", (now, node_id, rotation_id)
+            )
+            conn.execute(
+                "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                (now, node_id, "device_key_rotation_committed", f"rotation_id={rotation_id};fingerprint={rotation['new_fingerprint']}"),
+            )
+            return _rotation_response(identity, node_id, nonce, now, connection_path,
+                device_key_rotation_committed={"rotation_id": rotation_id, "new_fingerprint": rotation["new_fingerprint"]})
+
+        # Once a cancelled/expired rotation worker has reconnected with the still-active
+        # old identity, retire its unused staged certificate before renewal or a new rotation.
+        if current_cert_matches and node["pending_rotation_id"]:
+            cancelled_rotation = conn.execute(
+                """SELECT status FROM fleet_device_key_rotations
+                   WHERE node_id=? AND rotation_id=?""",
+                (node_id, node["pending_rotation_id"]),
+            ).fetchone()
+            if cancelled_rotation and cancelled_rotation["status"] in ("cancelled", "expired"):
+                conn.execute(
+                    """UPDATE fleet_node_credentials SET pending_certificate_pem=NULL,
+                       pending_serial_number=NULL,pending_issued_at=NULL,pending_expires_at=NULL,
+                       pending_public_key_pem=NULL,pending_rotation_id=NULL
+                       WHERE node_id=? AND pending_rotation_id=?""",
+                    (node_id, node["pending_rotation_id"]),
+                )
+                node = conn.execute(
+                    """SELECT n.*,c.certificate_pem,c.serial_number,c.expires_at AS credential_expires,
+                              c.revoked_at AS credential_revoked,c.pending_certificate_pem,
+                              c.pending_serial_number,c.pending_issued_at,c.pending_expires_at,
+                              c.pending_public_key_pem,c.pending_rotation_id,k.public_key_pem
+                       FROM fleet_nodes n JOIN fleet_node_credentials c ON c.node_id=n.node_id
+                       JOIN fleet_node_public_keys k ON k.node_id=n.node_id WHERE n.node_id=?""",
+                    (node_id,),
+                ).fetchone()
+                pending_cert = None
+                pending_cert_matches = False
 
         pending_certificate_presented = bool(
             pending_cert_matches and cert.not_valid_after_utc.timestamp() > now
@@ -1184,12 +1578,23 @@ def verify_worker_heartbeat(
     if active_comfyui_job_id:
         cancel_comfyui_job_id = fleet_comfyui.get_cancel_request(db_path, node_id, active_comfyui_job_id)
     update_offer = None
+    rotation_offer = None
     if not active_execution_job_id and not active_comfyui_job_id:
         from . import fleet_updates
         current_version = clean_agent_version or str(node["agent_version"] or "0.0.0")
         if clean_agent_version is not None:
             update_offer = fleet_updates.get_update_offer(db_path, node_id, current_version)
-        if update_offer is None:
+        if (update_offer is None and file_result is None and execution_result is None
+                and comfyui_result is None and comfyui_progress is None
+                and node_credential_expires - now > 30 * 24 * 60 * 60
+                and not node["pending_certificate_pem"]):
+            with _db(db_path) as conn:
+                rotation_offer = conn.execute(
+                    """SELECT rotation_id,challenge,expires_at,old_fingerprint FROM fleet_device_key_rotations
+                       WHERE node_id=? AND status='requested' AND expires_at>? ORDER BY requested_at DESC LIMIT 1""",
+                    (node_id, now),
+                ).fetchone()
+        if update_offer is None and rotation_offer is None:
             file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
             if file_task is None:
                 execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
@@ -1225,6 +1630,12 @@ def verify_worker_heartbeat(
     }
     if certificate_renewal is not None:
         signed_response["certificate_renewal"] = certificate_renewal
+    if rotation_offer:
+        signed_response["device_key_rotation_request"] = {
+            "protocol": "robist-device-key-rotation-request-v1", "node_id": node_id,
+            "rotation_id": rotation_offer["rotation_id"], "challenge": rotation_offer["challenge"],
+            "expires_at": int(rotation_offer["expires_at"]), "old_fingerprint": rotation_offer["old_fingerprint"],
+        }
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {
         "signed_response": signed_response,

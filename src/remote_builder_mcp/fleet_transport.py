@@ -84,6 +84,9 @@ def _serve_client(raw: socket.socket, context: ssl.SSLContext, db_path: Path, id
                         comfyui_progress=payload.get("comfyui_progress"),
                         agent_version=payload.get("agent_version"),
                         update_failed_release_id=payload.get("update_failed_release_id"),
+                        device_key_rotation_proof=payload.get("device_key_rotation_proof"),
+                        device_key_rotation_commit=payload.get("device_key_rotation_commit"),
+                        device_key_rotation_abort=payload.get("device_key_rotation_abort"),
                     )
                     writer.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
                     writer.flush()

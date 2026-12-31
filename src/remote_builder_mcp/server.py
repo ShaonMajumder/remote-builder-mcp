@@ -1437,6 +1437,34 @@ def get_node_info(node_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def request_fleet_device_key_rotation(node_id: str, confirmation: str) -> dict[str, Any]:
+    """Start coordinated worker device-key rotation; requires confirmation='ROTATE'."""
+    if confirmation != "ROTATE":
+        raise ValueError("Device-key rotation requires confirmation='ROTATE'.")
+    result = fleet_security.request_device_key_rotation(DB_PATH, node_id)
+    _audit_log("request_fleet_device_key_rotation", "requested", node_id,
+               detail=f"rotation_id={result['rotation_id']};expires_at={result['expires_at']}")
+    return result
+
+
+@mcp.tool()
+def get_fleet_device_key_rotation_status(node_id: str) -> dict[str, Any]:
+    """Return non-secret progress and recovery state for a worker key rotation."""
+    return fleet_security.get_device_key_rotation_status(DB_PATH, node_id)
+
+
+@mcp.tool()
+def cancel_fleet_device_key_rotation(node_id: str, rotation_id: str, confirmation: str) -> dict[str, Any]:
+    """Cancel an incomplete rotation while retaining the old active identity; requires confirmation='CANCEL'."""
+    if confirmation != "CANCEL":
+        raise ValueError("Cancelling device-key rotation requires confirmation='CANCEL'.")
+    result = fleet_security.cancel_device_key_rotation(DB_PATH, node_id, rotation_id)
+    _audit_log("cancel_fleet_device_key_rotation", "cancelled", node_id,
+               detail=f"rotation_id={rotation_id}")
+    return result
+
+
+@mcp.tool()
 def revoke_fleet_node(node_id: str, confirmation: str) -> dict[str, Any]:
     """Permanently revoke a secondary worker and cancel its grants, queued jobs and GPU reservations.
 
@@ -2453,6 +2481,9 @@ def main() -> None:
                 comfyui_progress=payload.get("comfyui_progress"),
                 agent_version=payload.get("agent_version"),
                 update_failed_release_id=payload.get("update_failed_release_id"),
+                device_key_rotation_proof=payload.get("device_key_rotation_proof"),
+                device_key_rotation_commit=payload.get("device_key_rotation_commit"),
+                device_key_rotation_abort=payload.get("device_key_rotation_abort"),
             )
             return JSONResponse(result)
         except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError, fleet_execution.RemoteExecutionError, fleet_comfyui.ComfyUIError) as exc:
