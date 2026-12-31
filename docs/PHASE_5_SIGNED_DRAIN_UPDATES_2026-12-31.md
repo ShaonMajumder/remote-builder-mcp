@@ -41,5 +41,5 @@
 - Dashboard update progress/logs, diagnostics and secret-scrubbed support bundles.
 - Production Authenticode signing, physical three-PC acceptance and independent security review.
 
-**Commit:** pending.
+**Commit:** `35f32b3` (`feat(fleet): add signed worker drain and update lifecycle`).
 **Push:** not performed.

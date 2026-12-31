@@ -164,4 +164,5 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 - Physical multi-PC LAN/relay and live update/rollback acceptance, production Authenticode signing and independent security review.
 
 ### Commit
-- Pending final review and commit. Do not push unless explicitly requested.
+- Committed as `35f32b3` (`feat(fleet): add signed worker drain and update lifecycle`).
+- Not pushed; do not push unless explicitly requested.
