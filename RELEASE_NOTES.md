@@ -10,6 +10,7 @@
 - Added Phase 4A signed hardware telemetry to LAN and HTTPS-relay heartbeats, including bounded CPU/RAM/disk/NVIDIA GPU/process snapshots, coordinator validation, replay-resistant signature binding and SQLite persistence.
 - Added the read-only `get_fleet_telemetry` MCP tool and telemetry-backed remote `node_health_check`; the Nodes dashboard now shows CPU/RAM utilization, GPU names and telemetry freshness.
 - Added `psutil` dependency and security/collector tests. Remote execution remains disabled. Existing worker executables must be rebuilt; physical installation on the GPU PC and work laptop, production signing and three-PC network acceptance remain release gates.
+- Began Phase 4B with worker-side confined file-operation primitives for tree/search/read/write/edit and read-only diff. Added path traversal/symlink rejection, size/result bounds, atomic writes and focused sandbox tests. These primitives are not yet connected to authenticated transport or MCP tools; remote file access remains disabled.
 
 ### Documentation
 - Added and updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` with the main-PC-controlled fleet architecture, implementation status, security boundaries and phased roadmap.

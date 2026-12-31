@@ -11,7 +11,7 @@ Last updated: 2026-12-31
 | Phase 2 — Enrollment and Windows Agent | Implemented in code | Authenticode signing, invitation lifecycle polish and physical acceptance |
 | Phase 3 — Secure connectivity | Implemented in code | Three-PC LAN/relay acceptance |
 | Phase 4A — Hardware and health telemetry | Implemented in code | Validate on installed GPU PC and work laptop |
-| Phase 4B — Remote file operations | Pending | Full implementation |
+| Phase 4B — Remote file operations | In progress | Worker-side sandbox primitives done; transport, grants and MCP routing pending |
 | Phase 4C — Controlled remote execution | Pending | Full implementation |
 | Phase 4D — GPU workload orchestration | Pending | Full implementation |
 | Phase 5 — Updates and lifecycle | Pending | Full implementation |
@@ -51,6 +51,13 @@ Last updated: 2026-12-31
 - Added `get_fleet_telemetry` MCP tool and telemetry-backed remote `node_health_check`.
 - Nodes dashboard displays CPU/RAM utilization, GPU names and telemetry age.
 - Added `psutil` as an explicit dependency.
+
+### Phase 4B — Worker file-operation sandbox (in progress)
+- Added `node_agent/file_ops.py` with confined tree, search, read, write, edit and read-only diff primitives.
+- Rejects absolute paths, parent traversal and symlink components; caps read/write sizes and listing/search result counts.
+- Writes use a temporary file plus atomic replacement.
+- Added `tests/test_node_file_ops.py` covering core operations, path traversal, size limits and symlink handling.
+- These primitives are not connected to the agent transport or exposed through MCP yet. No remote file access is enabled.
 
 ## Not complete / release blockers
 

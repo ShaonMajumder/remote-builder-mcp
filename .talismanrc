@@ -39,3 +39,7 @@ fileignoreconfig:
     checksum: 1a8444519455a2dddb69705cf1a9e903aef04be7fe599844d7fd28fcc890ae21
   - filename: tests/test_node_telemetry.py
     checksum: 29b675212d10975a8140c7d40f6a674c08f7404c34a3d135c070ececebe9350c
+  - filename: AGENT-fleet-phase4b-file-sandbox.md
+    checksum: d4fbb44132e02b2a53c0e3e5f0247d44c31e3881cbda26f8ec20b12ddbe01d4b
+  - filename: node_agent/file_ops.py
+    checksum: de40e4ec24be2cd1c2309e418ab391bc883e6e03764341f036a7edf016c0edc2

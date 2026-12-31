@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 are implemented in code; physical three-PC acceptance and production Authenticode signing remain external release blockers. Phase 4A signed hardware and health telemetry is implemented in code. Remote file and command execution remain disabled.
+**Status:** Phases 1–3 and Phase 4A are implemented in code. Phase 4B is in progress: worker-side confined file-operation primitives and tests are implemented, but authenticated dispatch, main-side workspace grants, relay support and MCP tools are not yet implemented. Remote file and command execution remain unavailable.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -25,13 +25,15 @@ The main PC remains the only execution-capable fleet member: secondary agents cu
 | Phase 2 — Coordinator identity, Node CA, installer and service | Implemented in code; production Authenticode signing and physical service acceptance pending |
 | Phase 3 — LAN discovery and authenticated relay | Implemented in code — mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
 | Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
-| Phase 4B–4D — Remote files, execution and GPU orchestration | Pending |
+| Phase 4B — Remote file operations | In progress — worker-side sandbox primitives implemented; coordinator dispatch and policy integration pending |
+| Phase 4C — Controlled remote execution | Pending |
+| Phase 4D — GPU workload orchestration | Pending |
 | Phase 5 — Updates, revocation and recovery | Pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Next implementation increment:** physically install and validate both secondary agents, then proceed to Phase 4B remote file operations. Phase 4A reports worker-signed telemetry over the existing authenticated heartbeat channel; it does not enable remote commands, file access or GPU jobs.
+**Current implementation increment:** Phase 4B worker-side file sandbox foundation. The current commit adds confined tree/search/read/write/edit and read-only diff primitives with bounded operations. These functions are not yet connected to the authenticated fleet transport or exposed as MCP tools. Physical worker validation remains a separate release gate.
 
 ---
 
@@ -692,8 +694,12 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Display CPU, RAM, GPU and telemetry freshness in the main Nodes dashboard.
 - Keep this phase read-only: no shell execution, file access, process control or GPU workload submission.
 
-**Phase 4B — Remote file operations (pending)**
-- Add node-targeted remote tree, search, read, write and diff operations with workspace approval parity and worker-side path enforcement.
+**Phase 4B — Remote file operations (in progress)**
+- Implemented worker-side confined primitives for tree, search, read, write, edit and read-only diff in `node_agent/file_ops.py`.
+- Enforce relative paths beneath an explicit granted root, reject parent traversal and symlink components, cap file sizes and result counts, and use atomic replacement for writes.
+- Added focused worker sandbox tests for read/write/edit/tree/search/diff, traversal, oversized files and symlink rejection.
+- Still required: coordinator-owned per-node workspace grants tied to the active MCP workspace approval/session; signed and expiring file-operation envelopes; worker-side grant validation; request/result dispatch over both LAN mTLS and signed HTTPS relay; MCP tools for tree/search/read/write/edit/diff; write-lock enforcement and audit correlation; end-to-end security tests.
+- Until those pieces are implemented, the new worker primitives are not remotely reachable and no remote file operation is enabled.
 
 **Phase 4C — Controlled remote execution (pending)**
 - Add signed job envelopes, explicit node targeting, execution grants, timeout, cancellation, bounded output and audit correlation. Never bypass the main coordinator's workspace approval or write-lock checks.
