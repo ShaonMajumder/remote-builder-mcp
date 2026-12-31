@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -48,6 +49,75 @@ class WorkerRevokedError(RuntimeError):
 
 class WorkerUpdateStarted(RuntimeError):
     """Raised after a verified update has been staged and its updater helper launched."""
+
+
+class WorkerCertificateRenewed(RuntimeError):
+    """Raised after a coordinator-signed replacement certificate is installed atomically."""
+
+
+def _accept_certificate_renewal(
+    signed_response: dict,
+    node_id: str,
+    worker_key: Ed25519PrivateKey,
+    state_path: Path,
+) -> None:
+    # Callers invoke this only after verifying the coordinator signature on
+    # the complete heartbeat acknowledgement.
+    renewal = signed_response.get("certificate_renewal")
+    if not isinstance(renewal, dict):
+        return
+    if renewal.get("protocol") != "robist-worker-certificate-renewal-v1" or renewal.get("node_id") != node_id:
+        raise RuntimeError("Coordinator certificate renewal identity mismatch.")
+    if renewal.get("serial_number") is None:
+        raise RuntimeError("Coordinator certificate renewal is missing its serial number.")
+    now = int(time.time())
+    issued_at = int(renewal.get("issued_at", 0))
+    expires_at = int(renewal.get("expires_at", 0))
+    if issued_at > now + 60 or expires_at <= now + 3600 or expires_at > now + 100 * 86400:
+        raise RuntimeError("Coordinator certificate renewal validity window is invalid.")
+    key_fingerprint = hashlib.sha256(
+        worker_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).hexdigest()
+    if renewal.get("public_key_fingerprint") != key_fingerprint:
+        raise RuntimeError("Coordinator certificate renewal is not bound to this device key.")
+    ca_cert = x509.load_pem_x509_certificate((state_path / "node-ca-certificate.pem").read_bytes())
+    cert = x509.load_pem_x509_certificate(str(renewal["certificate_pem"]).encode("ascii"))
+    if cert.issuer != ca_cert.subject or cert.serial_number != int(str(renewal["serial_number"]), 16):
+        raise RuntimeError("Renewed worker certificate issuer or serial mismatch.")
+    ca_public = ca_cert.public_key()
+    if not isinstance(ca_public, Ed25519PublicKey):
+        raise RuntimeError("Unsupported Node CA key.")
+    ca_public.verify(cert.signature, cert.tbs_certificate_bytes)
+    cert_public = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    key_public = worker_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if cert_public != key_public:
+        raise RuntimeError("Renewed worker certificate changed the approved device key.")
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    if f"urn:robist:node:{node_id}" not in san.get_values_for_type(x509.UniformResourceIdentifier):
+        raise RuntimeError("Renewed worker certificate node identity mismatch.")
+    eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+        raise RuntimeError("Renewed worker certificate is not valid for client authentication.")
+    if cert.not_valid_before_utc.timestamp() > now or cert.not_valid_after_utc.timestamp() != expires_at:
+        raise RuntimeError("Renewed worker certificate validity does not match its signed envelope.")
+    if cert.not_valid_after_utc.timestamp() - cert.not_valid_before_utc.timestamp() > 91 * 86400:
+        raise RuntimeError("Renewed worker certificate lifetime exceeds policy.")
+
+    # Persist informational metadata first and replace the certificate last.
+    # If the process is interrupted, the old credential remains usable until
+    # the atomic certificate rename has completed.
+    state_path_data = json.loads((state_path / "enrollment-state.json").read_text(encoding="utf-8"))
+    state_path_data["credential_expires"] = expires_at
+    state_path_data["credential_serial"] = str(renewal["serial_number"])
+    state_path_data["status"] = "approved"
+    state_file = state_path / "enrollment-state.json"
+    temp_state = state_file.with_suffix(".json.renewing")
+    temp_state.write_text(json.dumps(state_path_data, indent=2), encoding="utf-8")
+    os.replace(temp_state, state_file)
+    cert_path = state_path / "worker-certificate.pem"
+    temp_cert = cert_path.with_suffix(".pem.renewing")
+    temp_cert.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    os.replace(temp_cert, cert_path)
 
 
 class WorkerRemoteUninstallStarted(WorkerRevokedError):
@@ -251,6 +321,9 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
         raise RuntimeError("Coordinator heartbeat response identity/status mismatch.")
     if signed.get("status") == "revoked":
         _accept_revocation_command(signed, node_id, nonce, execution_runner, comfyui_runner, state_path)
+    if signed.get("certificate_renewal"):
+        _accept_certificate_renewal(signed, node_id, key, state_path)
+        raise WorkerCertificateRenewed("Coordinator-issued worker certificate was renewed.")
     _handle_update_offer(signed, node_id, coordinator_cert, state_path)
     _mark_healthy(state_path)
     if execution_runner and execution_result is not None:
@@ -439,6 +512,9 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 raise RuntimeError("Main coordinator LAN heartbeat acknowledgement is invalid.")
             if signed.get("status") == "revoked":
                 _accept_revocation_command(signed, str(state["node_id"]), nonce, execution_runner, comfyui_runner, path)
+            if signed.get("certificate_renewal"):
+                _accept_certificate_renewal(signed, str(state["node_id"]), key, path)
+                raise WorkerCertificateRenewed("Coordinator-issued worker certificate was renewed.")
             _handle_update_offer(signed, str(state["node_id"]), coordinator_cert, path)
             _mark_healthy(path)
             if execution_runner and execution_result is not None:
@@ -503,6 +579,12 @@ def run_agent(stop_event: threading.Event) -> None:
             if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert, execution_runner, comfyui_runner):
                 delay = 3.0
                 continue
+        except WorkerCertificateRenewed as exc:
+            logger.info("%s", exc)
+            state, key, cert, ca_cert, coordinator_cert = _load_identity(path)
+            cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+            delay = 3.0
+            continue
         except WorkerRevokedError as exc:
             logger.error("%s", exc)
             stop_event.set()
@@ -520,6 +602,12 @@ def run_agent(stop_event: threading.Event) -> None:
             )
             delay = 10.0
             stop_event.wait(15.0)
+        except WorkerCertificateRenewed as exc:
+            logger.info("%s", exc)
+            state, key, cert, ca_cert, coordinator_cert = _load_identity(path)
+            cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+            delay = 3.0
+            continue
         except WorkerRevokedError as exc:
             logger.error("%s", exc)
             stop_event.set()

@@ -202,3 +202,34 @@ Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the nex
 - Follow-up ACL hardening committed as `4d5a42e` (`fix(fleet): protect remote uninstall helper staging`).
 - Architecture cleanup-boundary clarification committed as `d9b9a15` (`docs(fleet): clarify remote uninstall cleanup boundary`).
 - Not pushed; do not push unless explicitly requested.
+
+## 2026-12-31 — Phase 5 worker certificate renewal and expired-certificate recovery
+
+### Request
+Resume implementing the next incomplete milestone in docs/MULTI_NODE_FLEET_ARCHITECTURE.md and update the architecture document.
+
+### Changes
+- Added a coordinator renewal path when a worker certificate has 30 days or less remaining. New certificates are valid for 90 days and retain the approved device public key and node ID.
+- Added pending-certificate schema fields and migration. Renewal is two-phase: coordinator retains the current credential, re-offers the same pending certificate after lost responses, and promotes it only after a signed heartbeat proves the worker has installed/presented the new certificate.
+- The coordinator-signed heartbeat acknowledgement carries the renewal envelope. Worker verifies the coordinator signature (at the heartbeat boundary), Node CA certificate signature, issuer, serial, node URI, client-auth EKU, public-key fingerprint and validity bounds.
+- Worker writes renewal metadata atomically and replaces the certificate file atomically, then closes/restarts its heartbeat session using the renewed credential.
+- Added expired-certificate recovery over HTTPS relay only. The exact still-registered expired certificate plus fresh device-key proof can request renewal. That recovery response contains no accepted telemetry/results and dispatches no work; it does not mark the node online. LAN mTLS remains unavailable for expired credentials, so normal LAN-first worker behavior falls back to relay.
+- Revoked workers are not renewed and continue to receive only signed drain/uninstall control responses.
+- Added certificate-renewal coverage to tests/test_fleet_security.py and created docs/PHASE_5_CERTIFICATE_RENEWAL_2026-12-31.md. Updated docs/MULTI_NODE_FLEET_ARCHITECTURE.md and node_agent/README.md.
+
+### Verification
+- Focused certificate-renewal tests: **6 passed**.
+- Full unittest discovery: **92 passed, 1 skipped** (symlink creation unavailable).
+- Python compilation passed for coordinator, worker and updated fleet security tests.
+- PyInstaller build version **1.2.6** completed. Setup archive inspection confirmed `apply_update.ps1` and `remote_uninstall.ps1` are embedded; update ZIP contains only `RobistNodeAgent.exe`. Build remains unsigned because no organization Authenticode certificate is configured.
+- Lost-response retry and promotion-on-new-certificate presentation are covered by tests.
+- Physical installed-service renewal/recovery, device-key rotation, Node CA rotation and damaged DPAPI-key recovery remain outstanding.
+
+### Remaining Phase 5 / Phase 6 work
+- Device-key/Node-CA rotation and recovery from damaged DPAPI key material or corrupted identity state.
+- Dashboard certificate expiry, update progress, diagnostics and secret-scrubbed support bundle.
+- Physical uninstall/update rollback/renewal acceptance across the main PC, GPU PC and work laptop.
+- Production Authenticode signing and independent security/resilience review.
+
+### Commit
+- Pending final review and commit. Do not push unless explicitly requested.

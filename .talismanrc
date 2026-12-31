@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: c57145bfeb7be077e8faa9ea2b1727570e4244f015f51b13c26c715ce884934e
+    checksum: c306a2e453d4c7e960ce224c4dc91b91681f7dad21c99c78ce3098586af1d774
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -14,13 +14,13 @@ fileignoreconfig:
   - filename: AGENT-fleet-phase2-enrollment.md
     checksum: 9eeb9312471a69dd674941675135546893e7d759d261ffd34d839d390835c84f
   - filename: tests/test_fleet_security.py
-    checksum: 92a01d28770355a9bb8b595535f881c4e0b6a0ea63edb855124c80a52138550b
+    checksum: aaf95d7ef1b11f0871251662bd575d5af646346210b2f0d01069fd28572b1fcd
   - filename: node_agent/enroll.py
     checksum: a28173149ef611193110e1bbc0324e430a877007ac537404ce908435a6e8c655
   - filename: src/remote_builder_mcp/fleet_security.py
-    checksum: b129b64c1f4d398480ba589541c864da520aed6cf9427cdd328f9d6401280273
+    checksum: 52ca8abf101995f399f3da9ca9c33cce3352eeae1abb6c89915e09b063faa66a
   - filename: node_agent/README.md
-    checksum: 486358ddcfeab51bed6742b282edea9110e80a6d3905adcfe2b147c4de00959c
+    checksum: 7cbdfb6129578be05b76e89f3031e1a41cb979212a61e8257abd0a096f01258f
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: tests/test_fleet_transport.py
@@ -32,7 +32,7 @@ fileignoreconfig:
   - filename: node_agent/installer.py
     checksum: af2e2c5e2d404a9066f7dba5fbbc617d77f6e4aa51d491f456c555b406c8b1bd
   - filename: node_agent/agent.py
-    checksum: 4c1a1fe4b32c08b054619f63956552590a07a18a01f51fe17b114c585ca954d3
+    checksum: 9e2da33c23b54402642a1fe21fcfd9752ead0739aac418b0ccffc771f48ade0c
   - filename: AGENT-fleet-phase4a-telemetry.md
     checksum: a60b2d1962411079936e190f7fc3480e3f438387d2b42578abc3216498713d45
   - filename: node_agent/telemetry.py
@@ -58,7 +58,10 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: fef3b26f37dea6f813f4ef850143b60ca0a66372023982cf1d09135370cd6aa0
+    checksum: 6dac47fa9bf74647827cd767dfad03fcb25424ab9a3b44e3cbe82b50ee0f99ea
+  - filename: docs/PHASE_5_CERTIFICATE_RENEWAL_2026-12-31.md
+    checksum: 2694ef45642ec9e92fca5f42d3235e63a819d40ffecb61102d986f4d1e6b9c55
+
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -68,7 +71,7 @@ fileignoreconfig:
   - filename: node_agent/execution_dispatch.py
     checksum: c81f60515f1e7a82234409b18e342deb60122b7479d2dfe0592887a0326fdab6
   - filename: node_agent/agent.py
-    checksum: 4c1a1fe4b32c08b054619f63956552590a07a18a01f51fe17b114c585ca954d3
+    checksum: 9e2da33c23b54402642a1fe21fcfd9752ead0739aac418b0ccffc771f48ade0c
   - filename: tests/test_fleet_transport.py
     checksum: ba10045996eff0ef4bb49ad7bca58ebcafd93fe148df4d1b65ef68480dd61d9f
   - filename: node_agent/appcontainer_runtime.py
@@ -96,15 +99,15 @@ fileignoreconfig:
   - filename: tests/test_fleet_updates.py
     checksum: d4e80a1727964a4287014557aa18020701ce35014e6014a0ad1013399f247cbe
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: c57145bfeb7be077e8faa9ea2b1727570e4244f015f51b13c26c715ce884934e
+    checksum: c306a2e453d4c7e960ce224c4dc91b91681f7dad21c99c78ce3098586af1d774
   - filename: node_agent/update_manager.py
     checksum: 3859ccd0589a25e6c99b62567590b6ce6d249b71c0f3ec803a576b5a9a359afe
   - filename: node_agent/README.md
-    checksum: 486358ddcfeab51bed6742b282edea9110e80a6d3905adcfe2b147c4de00959c
+    checksum: 7cbdfb6129578be05b76e89f3031e1a41cb979212a61e8257abd0a096f01258f
   - filename: tests/test_fleet_security.py
-    checksum: 92a01d28770355a9bb8b595535f881c4e0b6a0ea63edb855124c80a52138550b
+    checksum: aaf95d7ef1b11f0871251662bd575d5af646346210b2f0d01069fd28572b1fcd
   - filename: AGENT.md
-    checksum: fef3b26f37dea6f813f4ef850143b60ca0a66372023982cf1d09135370cd6aa0
+    checksum: 6dac47fa9bf74647827cd767dfad03fcb25424ab9a3b44e3cbe82b50ee0f99ea
   - filename: docs/PHASE_5_REMOTE_UNINSTALL_2026-12-31.md
     checksum: 271beaaed3a75a46390a3c8b87c052a3a1d9f59a846feecc9972377586cb1b3b
   - filename: node_agent/remote_uninstall.ps1

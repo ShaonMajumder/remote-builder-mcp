@@ -180,6 +180,10 @@ def ensure_security_schema(db_path: Path) -> None:
                 issued_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 revoked_at INTEGER,
+                pending_certificate_pem TEXT,
+                pending_serial_number TEXT,
+                pending_issued_at INTEGER,
+                pending_expires_at INTEGER,
                 FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS fleet_heartbeat_nonces (
@@ -199,6 +203,15 @@ def ensure_security_schema(db_path: Path) -> None:
             );
             """
         )
+        credential_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_node_credentials)")}
+        for column, definition in (
+            ("pending_certificate_pem", "TEXT"),
+            ("pending_serial_number", "TEXT"),
+            ("pending_issued_at", "INTEGER"),
+            ("pending_expires_at", "INTEGER"),
+        ):
+            if column not in credential_columns:
+                conn.execute(f"ALTER TABLE fleet_node_credentials ADD COLUMN {column} {definition}")
         invite_columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_pairing_invitations)")}
         if "enrolled_node_id" not in invite_columns:
             conn.execute("ALTER TABLE fleet_pairing_invitations ADD COLUMN enrolled_node_id TEXT")
@@ -445,6 +458,86 @@ def submit_enrollment(
         )
     return {"node_id": normalized_node_id, "hostname": hostname[:128], "status": "pending", "trusted": False,
             "public_key_fingerprint": fingerprint, "execution_allowed": False}
+
+
+def _renewal_envelope(
+    node_id: str,
+    cert_pem: str,
+    serial: str,
+    issued_at: int,
+    expires_at: int,
+    public_key: Ed25519PublicKey,
+) -> dict[str, Any]:
+    return {
+        "protocol": "robist-worker-certificate-renewal-v1",
+        "node_id": node_id,
+        "certificate_pem": cert_pem,
+        "serial_number": serial,
+        "issued_at": issued_at,
+        "expires_at": expires_at,
+        "public_key_fingerprint": hashlib.sha256(
+            public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ).hexdigest(),
+    }
+
+
+def _issue_worker_certificate(
+    conn: sqlite3.Connection,
+    identity: dict[str, Any],
+    node_id: str,
+    public_key: Ed25519PublicKey,
+    now: int,
+) -> dict[str, Any]:
+    """Stage a replacement certificate; keep the current one valid until proof of install."""
+    current = conn.execute(
+        """SELECT pending_certificate_pem,pending_serial_number,pending_issued_at,pending_expires_at
+           FROM fleet_node_credentials WHERE node_id=? AND revoked_at IS NULL""",
+        (node_id,),
+    ).fetchone()
+    if not current:
+        raise FleetSecurityError("Worker credential could not be renewed.")
+    if current["pending_certificate_pem"] and int(current["pending_expires_at"] or 0) > now:
+        return _renewal_envelope(
+            node_id, str(current["pending_certificate_pem"]), str(current["pending_serial_number"]),
+            int(current["pending_issued_at"]), int(current["pending_expires_at"]), public_key,
+        )
+
+    now_dt = datetime.fromtimestamp(now, timezone.utc)
+    expiry_dt = now_dt + timedelta(days=90)
+    ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Robist Node {node_id}")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_dt - timedelta(minutes=5))
+        .not_valid_after(expiry_dt)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(identity["node_ca_key"].public_key()), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"urn:robist:node:{node_id}")]),
+            critical=False,
+        )
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+        .sign(identity["node_ca_key"], algorithm=None)
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    serial = format(cert.serial_number, "x")
+    expires_at = int(expiry_dt.timestamp())
+    updated = conn.execute(
+        """UPDATE fleet_node_credentials
+           SET pending_certificate_pem=?,pending_serial_number=?,pending_issued_at=?,pending_expires_at=?
+           WHERE node_id=? AND revoked_at IS NULL""",
+        (cert_pem, serial, now, expires_at, node_id),
+    )
+    if updated.rowcount != 1:
+        raise FleetSecurityError("Worker credential could not be renewed.")
+    conn.execute(
+        "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+        (now, node_id, "worker_certificate_renewal_offered", f"certificate_serial={serial};expires_at={expires_at}"),
+    )
+    return _renewal_envelope(node_id, cert_pem, serial, now, expires_at, public_key)
 
 
 def approve_node(db_path: Path, identity_dir: Path, node_id: str, nickname: str | None = None) -> dict[str, Any]:
@@ -856,8 +949,8 @@ def verify_worker_heartbeat(
         eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
         if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
             raise FleetSecurityError("Worker certificate is not valid for client authentication.")
-        if cert.not_valid_before_utc.timestamp() > now or cert.not_valid_after_utc.timestamp() <= now:
-            raise FleetSecurityError("Worker certificate is expired or not yet valid.")
+        if cert.not_valid_before_utc.timestamp() > now:
+            raise FleetSecurityError("Worker certificate is not yet valid.")
         message = {
             "protocol": "robist-fleet-heartbeat-v1",
             "node_id": node_id,
@@ -898,7 +991,8 @@ def verify_worker_heartbeat(
         conn.execute("BEGIN IMMEDIATE")
         node = conn.execute(
             """SELECT n.*,c.certificate_pem,c.serial_number,c.expires_at AS credential_expires,
-                      c.revoked_at AS credential_revoked,k.public_key_pem
+                      c.revoked_at AS credential_revoked,c.pending_certificate_pem,
+                      c.pending_serial_number,c.pending_issued_at,c.pending_expires_at,k.public_key_pem
                FROM fleet_nodes n
                JOIN fleet_node_credentials c ON c.node_id=n.node_id
                JOIN fleet_node_public_keys k ON k.node_id=n.node_id
@@ -907,10 +1001,17 @@ def verify_worker_heartbeat(
         ).fetchone()
         if not node or node["node_type"] != "worker":
             raise FleetSecurityError("Unknown worker identity.")
-        if int(node["credential_expires"]) <= now:
-            raise FleetSecurityError("Worker credential has expired.")
         stored_cert = x509.load_pem_x509_certificate(str(node["certificate_pem"]).encode("ascii"))
-        if cert.serial_number != stored_cert.serial_number or cert.public_bytes(serialization.Encoding.DER) != stored_cert.public_bytes(serialization.Encoding.DER):
+        cert_der = cert.public_bytes(serialization.Encoding.DER)
+        current_cert_matches = cert_der == stored_cert.public_bytes(serialization.Encoding.DER)
+        pending_cert = (
+            x509.load_pem_x509_certificate(str(node["pending_certificate_pem"]).encode("ascii"))
+            if node["pending_certificate_pem"] else None
+        )
+        pending_cert_matches = bool(
+            pending_cert and cert_der == pending_cert.public_bytes(serialization.Encoding.DER)
+        )
+        if not current_cert_matches and not pending_cert_matches:
             raise FleetSecurityError("Worker certificate does not match the coordinator registry.")
         public_key = _load_public_key(str(node["public_key_pem"]))
         cert_public = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -929,6 +1030,35 @@ def verify_worker_heartbeat(
             )
         except sqlite3.IntegrityError as exc:
             raise FleetSecurityError("Replayed heartbeat nonce.") from exc
+
+        pending_certificate_presented = bool(
+            pending_cert_matches and cert.not_valid_after_utc.timestamp() > now
+        )
+        credential_expired = bool(
+            cert.not_valid_after_utc.timestamp() <= now
+            or (current_cert_matches and int(node["credential_expires"]) <= now)
+        )
+        if (pending_certificate_presented and node["status"] in ("approved", "online", "offline")
+                and node["trusted"] and node["revoked_at"] is None and node["credential_revoked"] is None):
+            conn.execute(
+                """UPDATE fleet_node_credentials
+                   SET certificate_pem=pending_certificate_pem,serial_number=pending_serial_number,
+                       issued_at=pending_issued_at,expires_at=pending_expires_at,
+                       pending_certificate_pem=NULL,pending_serial_number=NULL,
+                       pending_issued_at=NULL,pending_expires_at=NULL
+                   WHERE node_id=? AND revoked_at IS NULL""",
+                (node_id,),
+            )
+            conn.execute(
+                "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                (now, node_id, "worker_certificate_renewal_accepted", f"certificate_serial={node['pending_serial_number']}"),
+            )
+            credential_expired = False
+            node_credential_expires = int(node["pending_expires_at"])
+        else:
+            node_credential_expires = int(node["credential_expires"])
+        if credential_expired and connection_path != "relay":
+            raise FleetSecurityError("Expired worker certificates can recover only through the authenticated HTTPS relay.")
 
         # A revoked worker may make one final authenticated heartbeat solely to
         # receive a coordinator-signed drain command. Never accept its results,
@@ -980,6 +1110,29 @@ def verify_worker_heartbeat(
             raise FleetSecurityError("Worker is not approved.")
         if node["credential_revoked"] is not None:
             raise FleetSecurityError("Worker credential has been revoked.")
+
+        # Expired credentials may recover only through relay, with the exact
+        # registered certificate and a fresh device-key proof. Do not ingest
+        # telemetry/results or dispatch work until the replacement is installed.
+        if credential_expired:
+            renewal = _issue_worker_certificate(conn, identity, node_id, public_key, now)
+            signed_response = {
+                "protocol": "robist-fleet-heartbeat-ack-v1",
+                "node_id": node_id,
+                "nonce": nonce,
+                "timestamp": now,
+                "status": "approved",
+                "connection_path": connection_path,
+                "certificate_renewal": renewal,
+                "file_task": None,
+                "execution_task": None,
+                "comfyui_task": None,
+            }
+            response_signature = identity["identity_key"].sign(_canonical(signed_response))
+            return {
+                "signed_response": signed_response,
+                "coordinator_signature_b64": base64.b64encode(response_signature).decode("ascii"),
+            }
 
         changed = node["status"] != "online" or node["connection_path"] != connection_path
         if clean_telemetry is not None:
@@ -1042,6 +1195,20 @@ def verify_worker_heartbeat(
                 execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
             if file_task is None and execution_task is None:
                 comfyui_task = fleet_comfyui.claim_next_task(db_path, identity_dir, node_id)
+    certificate_renewal = None
+    pending_renewal = bool(
+        node["pending_certificate_pem"] and int(node["pending_expires_at"] or 0) > now
+        and not pending_certificate_presented
+    )
+    renewal_safe_idle = (
+        not active_execution_job_id and not active_comfyui_job_id
+        and file_result is None and execution_result is None and comfyui_result is None
+    )
+    if renewal_safe_idle and (pending_renewal or node_credential_expires - now <= 30 * 24 * 60 * 60):
+        with _db(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            certificate_renewal = _issue_worker_certificate(conn, identity, node_id, public_key, now)
+
     signed_response = {
         "protocol": "robist-fleet-heartbeat-ack-v1",
         "node_id": node_id,
@@ -1056,6 +1223,8 @@ def verify_worker_heartbeat(
         "cancel_comfyui_job_id": cancel_comfyui_job_id,
         "update_offer": update_offer,
     }
+    if certificate_renewal is not None:
+        signed_response["certificate_renewal"] = certificate_renewal
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {
         "signed_response": signed_response,
