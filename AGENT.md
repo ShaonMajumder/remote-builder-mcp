@@ -232,4 +232,5 @@ Resume implementing the next incomplete milestone in docs/MULTI_NODE_FLEET_ARCHI
 - Production Authenticode signing and independent security/resilience review.
 
 ### Commit
-- Pending final review and commit. Do not push unless explicitly requested.
+- Committed as `c7cd7b0` (`feat(fleet): renew worker certificates safely`).
+- Not pushed; do not push unless explicitly requested.

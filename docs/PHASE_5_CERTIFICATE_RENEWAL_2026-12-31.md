@@ -2,6 +2,8 @@
 
 **Status:** Implemented in coordinator and worker code; physical installed-service acceptance pending.
 
+**Commit:** `c7cd7b0` (`feat(fleet): renew worker certificates safely`).
+
 ## Delivered
 
 - Proactive renewal begins when the registered worker certificate has 30 days or less remaining and the worker has no active job or unacknowledged result. This avoids interrupting result acknowledgement.
