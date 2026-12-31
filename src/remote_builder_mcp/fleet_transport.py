@@ -17,7 +17,7 @@ from . import fleet_security
 log = logging.getLogger("remote_builder_mcp.fleet_transport")
 SERVICE_TYPE = "_robist-builder._tcp.local."
 PORT = 8766
-_MAX_LINE = 16384
+_MAX_LINE = 3 * 1024 * 1024
 
 
 def _server_context(db_path: Path, identity_dir: Path) -> ssl.SSLContext:
@@ -76,6 +76,7 @@ def _serve_client(raw: socket.socket, context: ssl.SSLContext, db_path: Path, id
                         int(payload["timestamp"]), str(payload["nonce"]),
                         cert_pem, str(payload["signature_b64"]), connection_path="lan",
                         telemetry=payload.get("telemetry"),
+                        file_result=payload.get("file_result"),
                     )
                     writer.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
                     writer.flush()

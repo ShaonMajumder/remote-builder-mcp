@@ -28,7 +28,8 @@ The service runs as LocalSystem and stores its protected identity under `%Progra
 - Heartbeat interval is 15 seconds; the main registry marks a worker offline after 45 seconds without an authenticated heartbeat.
 - Each heartbeat carries a bounded CPU, RAM, disk, NVIDIA GPU and process-resource snapshot. The worker Ed25519 signature covers the complete telemetry payload; the main coordinator validates and stores it before exposing it to MCP/dashboard clients.
 - Telemetry is capped at 8 KiB, with up to eight disks, eight GPUs and ten process summaries. Process command lines, environment variables and file contents are not collected.
-- Remote commands, file operations, tests, process control and GPU jobs remain disabled; telemetry is read-only.
+- Phase 4B enables only coordinator-signed, expiring file tasks (tree/search/read/write/edit/diff) over the existing LAN mTLS or signed relay heartbeat. Each task is bound to a worker node and a main-side session-scoped workspace grant; the worker returns a device-signed result. Worker path confinement and replay caching are enforced locally.
+- Arbitrary remote commands, pytest, desktop/process control and GPU jobs remain disabled. The main coordinator remains the only authorization authority; the worker never accepts inbound unauthenticated requests.
 
 ## Build and signing
 

@@ -34,7 +34,7 @@ def resolve_workspace_path(root: str | Path, relative_path: str, *, must_exist: 
     """Resolve a relative path inside one granted root, rejecting traversal and symlinks."""
     base = _root_path(root)
     raw = str(relative_path or "").strip()
-    if not raw or Path(raw).is_absolute() or "\x00" in raw:
+    if not raw or Path(raw).is_absolute() or Path(raw).drive or Path(raw).root or "\x00" in raw:
         raise FileOperationError("A non-empty relative workspace path is required.")
     candidate = Path(raw)
     if any(part in ("..", "") for part in candidate.parts):

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet, fleet_security, fleet_transport
+from . import fleet, fleet_file_ops, fleet_security, fleet_transport
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1475,6 +1475,128 @@ def node_health_check(node_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def grant_remote_workspace(node_id: str, local_rel_path: str, remote_root: str,
+                           approval_id: str, session_id: str, allow_write: bool = False,
+                           ttl_seconds: int = 86400) -> dict[str, Any]:
+    """Grant a worker a mapped remote folder, backed by a live local workspace approval."""
+    if allow_write and _is_write_locked():
+        raise PermissionError("The global write lock is enabled.")
+    _target, approved_root = _require_approved_workspace(
+        "grant_remote_workspace", local_rel_path, approval_id, session_id, require_write=allow_write
+    )
+    grant = fleet_file_ops.create_grant(
+        DB_PATH, node_id=node_id, remote_root=remote_root, local_root=str(approved_root),
+        local_approval_id=approval_id, session_id=session_id, allow_write=allow_write,
+        ttl_seconds=ttl_seconds,
+    )
+    _audit_log("grant_remote_workspace", "granted", remote_root, approval_id, session_id)
+    return grant
+
+
+def _run_remote_file_operation(tool_name: str, node_id: str, grant_id: str, session_id: str,
+                              operation: str, args: dict[str, Any], wait_seconds: int = 45) -> dict[str, Any]:
+    grant = fleet_file_ops.get_grant(DB_PATH, grant_id, session_id)
+    is_write = operation in fleet_file_ops.WRITE_OPERATIONS
+    if is_write and _is_write_locked():
+        raise PermissionError("Remote writes are paused by the global write-lock kill switch.")
+    _require_approved_workspace(
+        tool_name, str(grant["local_root"]), str(grant["local_approval_id"]),
+        session_id, require_write=is_write,
+    )
+    job = fleet_file_ops.enqueue_job(
+        DB_PATH, node_id=node_id, grant_id=grant_id, session_id=session_id,
+        operation=operation, args=args, write_locked=_is_write_locked(),
+    )
+    _audit_log(tool_name, "queued", grant["remote_root"], grant["local_approval_id"], session_id,
+               f"node_id={node_id} job_id={job['job_id']} operation={operation}")
+    result = fleet_file_ops.wait_for_job(DB_PATH, job["job_id"], session_id, wait_seconds)
+    _audit_log(tool_name, result["status"], grant["remote_root"], grant["local_approval_id"], session_id,
+               f"node_id={node_id} job_id={job['job_id']}")
+    return result
+
+
+@mcp.tool()
+def remote_file_tree(node_id: str, grant_id: str, session_id: str, rel_path: str = ".",
+                     max_depth: int = 4, max_entries: int = 200, wait_seconds: int = 45) -> dict[str, Any]:
+    """List a bounded tree beneath an explicitly granted worker workspace."""
+    return _run_remote_file_operation(
+        "remote_file_tree", node_id, grant_id, session_id, "tree",
+        {"relative_path": rel_path, "max_depth": max_depth, "max_entries": max_entries}, wait_seconds
+    )
+
+
+@mcp.tool()
+def remote_file_search(node_id: str, grant_id: str, session_id: str, rel_path: str, query: str,
+                       mode: str = "content", max_results: int = 100, wait_seconds: int = 45) -> dict[str, Any]:
+    """Search names or UTF-8 text beneath an explicitly granted worker workspace."""
+    return _run_remote_file_operation(
+        "remote_file_search", node_id, grant_id, session_id, "search",
+        {"relative_path": rel_path, "query": query, "mode": mode, "max_results": max_results}, wait_seconds
+    )
+
+
+@mcp.tool()
+def remote_file_read(node_id: str, grant_id: str, session_id: str, rel_path: str,
+                     wait_seconds: int = 45) -> dict[str, Any]:
+    """Read one bounded UTF-8 file from an explicitly granted worker workspace."""
+    return _run_remote_file_operation(
+        "remote_file_read", node_id, grant_id, session_id, "read", {"relative_path": rel_path}, wait_seconds
+    )
+
+
+@mcp.tool()
+def remote_file_write(node_id: str, grant_id: str, session_id: str, rel_path: str, content: str,
+                      wait_seconds: int = 45) -> dict[str, Any]:
+    """Write one file under a write-enabled grant and unlocked main kill switch."""
+    return _run_remote_file_operation(
+        "remote_file_write", node_id, grant_id, session_id, "write",
+        {"relative_path": rel_path, "content": content}, wait_seconds
+    )
+
+
+@mcp.tool()
+def remote_file_edit(node_id: str, grant_id: str, session_id: str, rel_path: str,
+                     old_text: str, new_text: str, wait_seconds: int = 45) -> dict[str, Any]:
+    """Apply an exact text edit on an explicitly granted worker workspace."""
+    return _run_remote_file_operation(
+        "remote_file_edit", node_id, grant_id, session_id, "edit",
+        {"relative_path": rel_path, "old_text": old_text, "new_text": new_text}, wait_seconds
+    )
+
+
+@mcp.tool()
+def remote_file_diff(node_id: str, grant_id: str, session_id: str, rel_path: str,
+                     proposed_content: str, wait_seconds: int = 45) -> dict[str, Any]:
+    """Return a read-only unified diff for a worker file without applying it."""
+    return _run_remote_file_operation(
+        "remote_file_diff", node_id, grant_id, session_id, "diff",
+        {"relative_path": rel_path, "proposed_content": proposed_content}, wait_seconds
+    )
+
+
+@mcp.tool()
+def list_remote_workspace_grants(session_id: str) -> list[dict[str, Any]]:
+    """List remote workspace grants owned by this MCP session."""
+    if not session_id.strip():
+        raise ValueError("session_id is required.")
+    fleet_file_ops.ensure_schema(DB_PATH)
+    with fleet_security._db(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT grant_id,node_id,remote_root,local_root,local_approval_id,allow_write,created_at,expires_at,revoked_at FROM fleet_remote_workspace_grants WHERE session_id=? ORDER BY created_at DESC",
+            (session_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@mcp.tool()
+def revoke_remote_workspace(grant_id: str, session_id: str) -> dict[str, Any]:
+    """Revoke a remote workspace grant and cancel outstanding jobs."""
+    result = fleet_file_ops.revoke_grant(DB_PATH, grant_id, session_id)
+    _audit_log("revoke_remote_workspace", "revoked", grant_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
 def session_info() -> dict[str, Any]:
     schema_info = _schema_state_payload(SITE_URL or f"http://{HOST}:{PORT}")
     return {
@@ -2013,10 +2135,10 @@ def main() -> None:
 
     async def fleet_relay_heartbeat(request: Request):
         content_length = request.headers.get("content-length", "")
-        if content_length.isdigit() and int(content_length) > 16384:
+        if content_length.isdigit() and int(content_length) > 3 * 1024 * 1024:
             return JSONResponse({"error": "Heartbeat request too large"}, status_code=413)
         raw = await request.body()
-        if len(raw) > 16384:
+        if len(raw) > 3 * 1024 * 1024:
             return JSONResponse({"error": "Heartbeat request too large"}, status_code=413)
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -2031,9 +2153,10 @@ def main() -> None:
                 certificate_pem=str(payload.get("certificate_pem", "")),
                 signature_b64=str(payload.get("signature_b64", "")),
                 telemetry=payload.get("telemetry"),
+                file_result=payload.get("file_result"),
             )
             return JSONResponse(result)
-        except fleet_security.FleetSecurityError as exc:
+        except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return JSONResponse({"error": f"Invalid heartbeat: {exc}"}, status_code=400)

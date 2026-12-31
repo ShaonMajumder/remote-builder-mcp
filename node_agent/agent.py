@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.x509.oid import NameOID
 
 from node_agent.telemetry import collect_telemetry
+from node_agent.file_dispatch import execute_signed_file_task
 
 
 def state_dir() -> Path:
@@ -54,7 +55,8 @@ def _load_identity(path: Path):
 
 
 def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: str,
-                     coordinator_cert: x509.Certificate) -> None:
+                     coordinator_cert: x509.Certificate, state_path: Path,
+                     file_result: dict | None = None) -> dict | None:
     now = int(time.time())
     nonce = os.urandom(24).hex()
     telemetry = collect_telemetry()
@@ -62,6 +64,8 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
         "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
         "timestamp": now, "nonce": nonce, "telemetry": telemetry,
     }
+    if file_result is not None:
+        message["file_result"] = file_result
     signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
     payload = {**message, "certificate_pem": cert_pem, "signature_b64": signature}
     request = urllib.request.Request(
@@ -70,8 +74,8 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=12) as response:
-        result = json.loads(response.read(16384).decode("utf-8"))
+    with urllib.request.urlopen(request, timeout=20) as response:
+        result = json.loads(response.read(3 * 1024 * 1024).decode("utf-8"))
     signed = result.get("signed_response")
     if not isinstance(signed, dict):
         raise RuntimeError("Coordinator response is missing its signed envelope.")
@@ -83,6 +87,11 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
             or signed.get("node_id") != node_id or signed.get("nonce") != nonce
             or signed.get("status") != "approved" or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
         raise RuntimeError("Coordinator heartbeat response identity/status mismatch.")
+    task = signed.get("file_task")
+    return execute_signed_file_task(
+        task, node_id=node_id, coordinator_certificate=coordinator_cert,
+        worker_key=key, state_dir=state_path,
+    ) if task else None
 
 
 
@@ -177,6 +186,7 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
         coordinator_pub = coordinator_cert.public_key()
         if not isinstance(coordinator_pub, Ed25519PublicKey):
             raise RuntimeError("Unsupported coordinator signing key.")
+        pending_file_result = None
         while not stop_event.is_set():
             now = int(time.time())
             nonce = os.urandom(24).hex()
@@ -188,13 +198,18 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                 "nonce": nonce,
                 "telemetry": telemetry,
             }
+            if pending_file_result is not None:
+                message["file_result"] = pending_file_result
             signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
-            writer.write(json.dumps({
+            wire_payload = {
                 "timestamp": now, "nonce": nonce, "signature_b64": signature, "telemetry": telemetry,
-            }, separators=(",", ":")).encode("utf-8") + b"\n")
+            }
+            if pending_file_result is not None:
+                wire_payload["file_result"] = pending_file_result
+            writer.write(json.dumps(wire_payload, separators=(",", ":")).encode("utf-8") + b"\n")
             writer.flush()
-            line = reader.readline(16385)
-            if not line or len(line) > 16384:
+            line = reader.readline(3 * 1024 * 1024 + 1)
+            if not line or len(line) > 3 * 1024 * 1024:
                 raise RuntimeError("Main coordinator closed the LAN worker channel.")
             result = json.loads(line.decode("utf-8"))
             signed = result["signed_response"]
@@ -207,6 +222,11 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                     or signed.get("status") != "approved" or signed.get("connection_path") != "lan"
                     or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
                 raise RuntimeError("Main coordinator LAN heartbeat acknowledgement is invalid.")
+            task = signed.get("file_task")
+            pending_file_result = execute_signed_file_task(
+                task, node_id=state["node_id"], coordinator_certificate=coordinator_cert,
+                worker_key=key, state_dir=path,
+            ) if task else None
             stop_event.wait(15.0)
     return True
 
@@ -234,6 +254,7 @@ def run_agent(stop_event: threading.Event) -> None:
     if not coordinator_id:
         raise RuntimeError("Coordinator identity is missing. Re-pair this worker from the main PC.")
     delay = 3.0
+    pending_file_result = None
     while not stop_event.is_set():
         try:
             if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert):
@@ -242,7 +263,10 @@ def run_agent(stop_event: threading.Event) -> None:
         except Exception as exc:
             logger.info("LAN channel unavailable; trying HTTPS relay: %s", exc)
         try:
-            _relay_heartbeat(coordinator_url, state["node_id"], key, cert_pem, coordinator_cert)
+            pending_file_result = _relay_heartbeat(
+                coordinator_url, state["node_id"], key, cert_pem, coordinator_cert,
+                path, pending_file_result,
+            )
             delay = 10.0
             stop_event.wait(15.0)
         except Exception as exc:

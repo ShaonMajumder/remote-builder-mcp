@@ -22,9 +22,9 @@ fileignoreconfig:
   - filename: node_agent/README.md
     checksum: 495f29e33a55d41721a4dfa82deb4113b943edbb432332d7b016b1d65c91a4b3
   - filename: FLEET_IMPLEMENTATION_STATUS.md
-    checksum: 75e74f3f25d7ecedf4fa693c4e148732f332684c65ff0a092c765bfa0c69f179
+    checksum: ade6f21aa515fb31ca6811f2ab659a1786f4c8e387258f8fca614e8b5797ec04
   - filename: tests/test_fleet_transport.py
-    checksum: 3b46653d5a6961055be642f2f70022921cd4f1f86d9a16f3442550a148e298b1
+    checksum: 06b8613f5d4e8bc9a7d8b80fc99addbca8476a2024848c0a582a3eed2dd47a23
   - filename: AGENT-fleet-phase2-packaging-phase3-transport.md
     checksum: bab153edb2c3883a29b38d38caec697617a1c5dfeccd508a035c7aa9fe2ffe4c
   - filename: src/remote_builder_mcp/fleet_transport.py
@@ -32,7 +32,7 @@ fileignoreconfig:
   - filename: node_agent/installer.py
     checksum: c08170820db12da499c2737737ba230eca01d577655fea92b7023d95f7f88ec9
   - filename: node_agent/agent.py
-    checksum: b02871f3a9dd3bb3a235b58041b1f495fa5515492b7814f9898cf5727708ecfa
+    checksum: cbc04bda528a62bdb5ee3955034d84759c475540b4599cc8aaa393a3141af2b9
   - filename: AGENT-fleet-phase4a-telemetry.md
     checksum: a60b2d1962411079936e190f7fc3480e3f438387d2b42578abc3216498713d45
   - filename: node_agent/telemetry.py
@@ -43,3 +43,11 @@ fileignoreconfig:
     checksum: d4fbb44132e02b2a53c0e3e5f0247d44c31e3881cbda26f8ec20b12ddbe01d4b
   - filename: node_agent/file_ops.py
     checksum: de40e4ec24be2cd1c2309e418ab391bc883e6e03764341f036a7edf016c0edc2
+  - filename: AGENT-fleet-phase4b-remote-file-ops.md
+    checksum: 0487e3ceaaf658fde0f533790c723def810d5d99a1eeb57db9de910f72b9a846
+  - filename: node_agent/file_dispatch.py
+    checksum: d683923d60a367ff08ad4fb94ec73d4e99742efe9e7a2920e1f3bbf0dc7942fc
+  - filename: tests/test_fleet_file_ops.py
+    checksum: 065ca90340f00fc41a2e2c7ddc5335f5e15c945f85a47d03ac9fdd0716b9f6c1
+  - filename: src/remote_builder_mcp/fleet_file_ops.py
+    checksum: 4a2b36c79cf113e3f25011f773dd30728fd9e8f9b9f7614f1ad80e0c45ee6b09

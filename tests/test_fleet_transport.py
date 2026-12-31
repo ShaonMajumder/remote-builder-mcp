@@ -16,8 +16,9 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from remote_builder_mcp import fleet_security, fleet_transport
+from remote_builder_mcp import fleet_file_ops, fleet_security, fleet_transport
 from node_agent.enroll import _dpapi
+from node_agent.file_dispatch import execute_signed_file_task
 from node_agent.installer import _protect_machine
 
 
@@ -25,8 +26,10 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
+        self.root = root
         self.db = root / "fleet.sqlite3"
         self.identity_dir = root / "logs" / "fleet_identity"
+        self.identity = fleet_security.ensure_identity(self.db, self.identity_dir)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -118,6 +121,140 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
         stored = fleet_security.fleet.get_node(self.db, node_id)
         self.assertEqual(stored["telemetry"]["cpu"]["model"], "LAN Test CPU")
         self.assertEqual(stored["telemetry"]["memory"]["utilization_percent"], 50.0)
+
+
+    def test_tls13_channel_dispatches_signed_file_task_and_accepts_worker_result(self):
+        invitation = fleet_security.create_invitation(
+            self.db, self.identity_dir, coordinator_url="https://main.example"
+        )
+        worker_key = Ed25519PrivateKey.generate()
+        public_pem = worker_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode("ascii")
+        node_id = str(uuid.uuid4())
+        proof = worker_key.sign(
+            f"{invitation['invitation_id']}:{invitation['payload']['challenge_nonce']}".encode()
+        )
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, public_pem, base64.b64encode(proof).decode("ascii"), "FILE-TLS-WORKER", "Windows",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, "file-tls-worker")
+        provision = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )["envelope"]
+        worker_cert_pem = provision["certificate_pem"]
+        now = int(time.time())
+        nonce = secrets.token_hex(24)
+        heartbeat = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+                     "timestamp": now, "nonce": nonce}
+        heartbeat_sig = base64.b64encode(worker_key.sign(fleet_security._canonical(heartbeat))).decode("ascii")
+        fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, nonce, worker_cert_pem, heartbeat_sig, connection_path="lan"
+        )
+
+        workspace = self.root / "worker-workspace"
+        workspace.mkdir()
+        (workspace / "hello.txt").write_text("transport file result", encoding="utf-8")
+        with fleet_security._db(self.db) as conn:
+            conn.execute(
+                """CREATE TABLE workspace_approvals (
+                    approval_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, resolved_path TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '', allow_write INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO workspace_approvals
+                (approval_id,rel_path,resolved_path,session_id,allow_write,created_at,expires_at,revoked)
+                VALUES(?,?,?,?,?,?,?,0)""",
+                ("apr_tls", str(self.root), str(self.root), "tls-session", 1, now, now + 3600),
+            )
+        grant = fleet_file_ops.create_grant(
+            self.db, node_id=node_id, remote_root=str(workspace), local_root=str(self.root),
+            local_approval_id="apr_tls", session_id="tls-session", allow_write=True, ttl_seconds=3600,
+        )
+        job = fleet_file_ops.enqueue_job(
+            self.db, node_id=node_id, grant_id=grant["grant_id"], session_id="tls-session",
+            operation="read", args={"relative_path": "hello.txt"}, write_locked=False,
+        )
+
+        server_context = fleet_transport._server_context(self.db, self.identity_dir)
+        client_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=provision["node_ca_certificate_pem"])
+        client_context.minimum_version = ssl.TLSVersion.TLSv1_3
+        client_context.maximum_version = ssl.TLSVersion.TLSv1_3
+        client_context.check_hostname = False
+        with tempfile.TemporaryDirectory() as files:
+            cert_path = Path(files) / "worker.pem"
+            key_path = Path(files) / "worker-key.pem"
+            cert_path.write_text(worker_cert_pem, encoding="ascii")
+            key_path.write_bytes(worker_key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ))
+            client_context.load_cert_chain(str(cert_path), str(key_path))
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            observed = {}
+
+            def accept_one():
+                try:
+                    raw, _address = listener.accept()
+                    fleet_transport._serve_client(raw, server_context, self.db, self.identity_dir)
+                except Exception as exc:
+                    observed["error"] = repr(exc)
+                finally:
+                    listener.close()
+
+            thread = threading.Thread(target=accept_one, daemon=True)
+            thread.start()
+            coordinator_cert = x509.load_pem_x509_certificate(
+                self.identity["coordinator_certificate_pem"].encode("ascii")
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with client_context.wrap_socket(raw, server_hostname="localhost") as client:
+                    self.assertEqual(client.version(), "TLSv1.3")
+                    client.settimeout(20)
+                    reader = client.makefile("rb")
+
+                    def heartbeat(file_result=None):
+                        ts = int(time.time())
+                        n = secrets.token_hex(24)
+                        message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+                                   "timestamp": ts, "nonce": n}
+                        wire = {"timestamp": ts, "nonce": n}
+                        if file_result is not None:
+                            message["file_result"] = file_result
+                            wire["file_result"] = file_result
+                        wire["signature_b64"] = base64.b64encode(
+                            worker_key.sign(fleet_security._canonical(message))
+                        ).decode("ascii")
+                        client.sendall(json.dumps(wire, separators=(",", ":")).encode("utf-8") + b"\n")
+                        response = json.loads(reader.readline(3 * 1024 * 1024 + 1).decode("utf-8"))
+                        signed = response["signed_response"]
+                        coordinator_cert.public_key().verify(
+                            base64.b64decode(response["coordinator_signature_b64"]),
+                            fleet_security._canonical(signed),
+                        )
+                        return signed
+
+                    first = heartbeat()
+                    task = first["file_task"]
+                    self.assertEqual(task["envelope"]["job_id"], job["job_id"])
+                    worker_result = execute_signed_file_task(
+                        task, node_id=node_id, coordinator_certificate=coordinator_cert,
+                        worker_key=worker_key, state_dir=self.root / "worker-state",
+                    )
+                    second = heartbeat(worker_result)
+                    self.assertIsNone(second["file_task"])
+            thread.join(timeout=5)
+
+        self.assertNotIn("error", observed, observed.get("error"))
+        stored = fleet_file_ops.get_job(self.db, job["job_id"], "tls-session")
+        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["result"]["result"]["content"], "transport file result")
 
 
 if __name__ == "__main__":

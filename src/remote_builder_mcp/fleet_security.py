@@ -724,8 +724,9 @@ def verify_worker_heartbeat(
     signature_b64: str,
     connection_path: str = "relay",
     telemetry: dict[str, Any] | None = None,
+    file_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Authenticate a LAN or HTTPS-relayed heartbeat and its optional signed telemetry."""
+    """Authenticate a worker heartbeat, telemetry and optional signed file-job result."""
     now = int(time.time())
     if abs(now - int(timestamp)) > 60:
         raise FleetSecurityError("Heartbeat timestamp is outside the permitted window.")
@@ -758,6 +759,8 @@ def verify_worker_heartbeat(
         }
         if clean_telemetry is not None:
             message["telemetry"] = telemetry
+        if file_result is not None:
+            message["file_result"] = file_result
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -820,6 +823,11 @@ def verify_worker_heartbeat(
                 (now, node_id, "worker_connected", f"authenticated {connection_path} heartbeat"),
             )
 
+    if file_result is not None:
+        from . import fleet_file_ops
+        fleet_file_ops.accept_result(db_path, node_id, file_result)
+    from . import fleet_file_ops
+    file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
     signed_response = {
         "protocol": "robist-fleet-heartbeat-ack-v1",
         "node_id": node_id,
@@ -827,6 +835,7 @@ def verify_worker_heartbeat(
         "timestamp": now,
         "status": "approved",
         "connection_path": connection_path,
+        "file_task": file_task,
     }
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {

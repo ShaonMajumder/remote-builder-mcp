@@ -261,6 +261,12 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | `get_fleet_telemetry` | Read-only | Read the latest coordinator-validated CPU, RAM, disk, GPU and process telemetry for one node or the fleet |
 | `node_health_check` | Read-only | Check main-node health locally or report remote-worker health from fresh signed telemetry; does not execute commands |
+| `grant_remote_workspace` | Active session approval | Map an approved main-PC workspace to one online worker; write access requires a write-enabled approval |
+| `list_remote_workspace_grants` | Session-scoped | List remote folder grants for the current MCP session |
+| `revoke_remote_workspace` | Session-scoped | Revoke a remote folder grant and cancel outstanding jobs |
+| `remote_file_tree` / `remote_file_search` | Remote read grant | Browse a worker workspace |
+| `remote_file_read` / `remote_file_diff` | Remote read grant | Read a bounded UTF-8 file or preview a diff on a worker |
+| `remote_file_write` / `remote_file_edit` | Remote write grant + global write lock off | Write or edit a worker file |
 
 | `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
 
@@ -300,9 +306,11 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 ### Fleet enrollment and worker service (Phase 2/3)
 
-After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. From the main PC's tray dashboard, open **Nodes > Add Computer** and export the 10-minute, single-use invitation. Copy the invitation and `dist/RobistNodeSetup.exe` to the secondary Windows PC. Double-click the installer, select the invitation, verify the full SHA-256 coordinator fingerprint shown on the main dashboard, and approve the pending node from the main PC. The installer migrates the worker key to machine-scope DPAPI and installs the automatic Windows service. See [node_agent/README.md](node_agent/README.md) for build and installation details.
+After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. From the main PC's tray dashboard, open **Nodes > Add Computer** and export the 10-minute, single-use invitation. Copy the invitation and `dist/RobistNodeSetup.exe` to the secondary Windows PC. Double-click the installer, select the invitation, verify the full SHA-256 coordinator fingerprint shown on the main dashboard, and approve the pending node from the main PC. The installer migrates the worker key to machine-scope DPAPI and installs the automatic Windows service. See [node_agent/README.md](node_agent/README.md) for build and installation details.
 
-The main PC advertises `_robist-builder._tcp.local.` and accepts direct TLS 1.3 mTLS worker sessions on TCP 8766. If LAN is unavailable, the agent uses signed heartbeat messages through `POST /fleet/relay/heartbeat` over the existing HTTPS Cloudflare route. The relay uses end-to-end application signatures because Cloudflare terminates edge TLS. Heartbeats update online/offline status; remote command, file, test and GPU execution remain disabled.
+The main PC advertises `_robist-builder._tcp.local.` and accepts direct TLS 1.3 mTLS worker sessions on TCP 8766. If LAN is unavailable, the agent uses signed heartbeat messages through `POST /fleet/relay/heartbeat` over the existing HTTPS Cloudflare route. The relay uses end-to-end application signatures because Cloudflare terminates edge TLS. Heartbeats update online/offline status and carry coordinator-signed file tasks plus worker-signed results. Phase 4B remote file operations are available only through explicit per-node grants backed by a live MCP workspace approval; arbitrary remote commands, pytest, desktop control and GPU workload execution remain disabled.
+
+For remote file access, first call `approve_workspace` for the main-side project and retain its `approval_id` and `session_id`. Then call `grant_remote_workspace` with the target `node_id`, the approved local folder, and the absolute folder path on the worker. Use the returned `grant_id` with `remote_file_tree`, `remote_file_search`, `remote_file_read`, `remote_file_diff`, `remote_file_write` or `remote_file_edit`. Write operations require a write-enabled approval and the main dashboard's global write lock to be off. Grants are session-scoped and can be revoked with `revoke_remote_workspace`.
 
 `RobistNodeSetup.exe` and `RobistNodeAgent.exe` currently build as unsigned development artifacts. Production Authenticode signing requires an organization-issued code-signing certificate; do not distribute these as production-trusted installers until signed and verified.
 
