@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 and Phase 4A–4B are implemented in code. Phase 4B now includes per-node approval-backed workspace grants, signed task/result dispatch over LAN mTLS and HTTPS relay heartbeats, worker-side confined file operations, and MCP tools. Physical worker acceptance and security review remain pending. Phase 4C arbitrary remote command execution and Phase 4D GPU workload orchestration are not implemented.
+**Status:** Phases 1–3 and Phase 4A–4C are implemented in code. Phase 4D is in progress: capacity-aware GPU node selection is implemented, while ComfyUI submission/progress/cancellation and bounded artifact retrieval remain pending. Phase 4C currently supports explicit, session-scoped, exact-executable remote jobs in a verified no-capability, low-integrity AppContainer with read-only workspace access, process-tree limits, bounded output and cancellation. Writable execution is deliberately disabled until isolated workspace writeback is implemented. Physical worker acceptance, production signing and independent security review remain pending. Phase 5 lifecycle updates and Phase 6 full security acceptance are not complete.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -14,7 +14,7 @@ The repository already contains the Phase 1 main-node foundation:
 - Nodes tab in the existing Tkinter tray dashboard.
 - Existing `start.bat`, MCP endpoint, workspace approval checks and write lock remain the operating foundation.
 
-The main PC remains the only MCP endpoint and authorization control plane. Secondary agents provide authenticated connectivity, signed telemetry and explicitly granted file operations. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval, worker certificates, packaged service and installer. Phase 3 provides persistent authenticated LAN mTLS and signed HTTPS relay heartbeats. Phase 4A adds worker-signed hardware/health telemetry; Phase 4B adds coordinator-signed, workspace-confined file operations with worker-signed results. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. Arbitrary command execution and GPU job submission remain disabled.
+The main PC remains the only MCP endpoint and authorization control plane. Secondary agents provide authenticated connectivity, signed telemetry, explicitly granted file operations and controlled read-only executable jobs. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval, worker certificates, packaged service and installer. Phase 3 provides persistent authenticated LAN mTLS and signed HTTPS relay heartbeats. Phase 4A adds worker-signed hardware/health telemetry; Phase 4B adds coordinator-signed, workspace-confined file operations with worker-signed results; Phase 4C adds separate execution grants and no-capability AppContainer jobs. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. Unrestricted shell commands, writable remote execution and GPU job submission remain disabled.
 
 ### What remains
 
@@ -26,14 +26,14 @@ The main PC remains the only MCP endpoint and authorization control plane. Secon
 | Phase 3 — LAN discovery and authenticated relay | Implemented in code — mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
 | Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
 | Phase 4B — Remote file operations | Implemented in code — physical LAN/relay acceptance pending |
-| Phase 4C — Controlled remote execution | Pending |
-| Phase 4D — GPU workload orchestration | Pending |
+| Phase 4C — Controlled remote execution | Implemented in code — exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
+| Phase 4D — GPU workload orchestration | In progress — fresh-telemetry GPU capacity selection implemented; ComfyUI job lifecycle pending |
 | Phase 5 — Updates, revocation and recovery | Pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Current implementation increment:** Phase 4B remote file operations are implemented in code. The main PC creates per-node remote folder grants backed by live session-scoped workspace approvals. It sends short-lived signed task envelopes over the existing LAN mTLS or signed HTTPS relay heartbeat response; workers validate and execute confined tree/search/read/write/edit/diff operations and return device-signed results. The main verifies and audits results and enforces write approval plus the global write lock. Physical worker validation remains a separate release gate.
+**Current implementation increment:** Phase 4C controlled read-only execution is now implemented in code on top of Phase 4B. The main PC creates a separate session-scoped execution grant backed by a live workspace approval and an exact executable allowlist. It dispatches short-lived coordinator-signed jobs over LAN mTLS or the signed HTTPS relay; the worker verifies the envelope and executes only inside a per-job AppContainer with no capabilities, Low integrity, a read-only workspace ACL, private writable temp/profile directories, Job Object resource/process-tree limits, bounded stdout/stderr pipes and cancellation. Worker results are device-signed and replay-safe. Shell executables are denied. Writable workspace execution is intentionally rejected until a staged writeback design is implemented and tested. Physical worker validation remains a separate release gate.
 
 ---
 
@@ -130,7 +130,7 @@ The installer/agent automatically:
 5. After approval, validates the signed provisioning envelope and worker certificate.
 6. Migrates the device key from user DPAPI to machine-scope DPAPI and installs the Windows service.
 7. Discovers the main node over mDNS and opens a TLS 1.3 mTLS connection; if LAN is unavailable, uses signed HTTPS relay heartbeats.
-8. Reports health/connection status only. Remote execution is still disabled.
+8. Reports health/connection status and accepts only coordinator-signed, separately granted, exact-executable read-only jobs in the AppContainer. Unrestricted shell execution and workspace writes remain disabled.
 
 If discovery fails, the agent continues retrying in the background and uses the relay path when available. A normal user should not need to troubleshoot this. A small optional status window may say **Finding main PC…** or **Waiting for approval**; it must not become a required setup wizard.
 
@@ -705,14 +705,23 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Added automated tests for grant revocation, write-lock enforcement, task signature/tamper, replay/idempotency, worker result signatures, and TLS 1.3 dispatch/result flow.
 - Physical LAN/relay worker acceptance, failure-injection, and independent security review remain release gates.
 
-**Phase 4C — Controlled remote execution (pending)**
-- Add signed job envelopes, explicit node targeting, execution grants, timeout, cancellation, bounded output and audit correlation. Never bypass the main coordinator's workspace approval or write-lock checks.
-- Do not execute remote shell commands as the Node Agent's LocalSystem service identity. Before enabling command execution, implement a dedicated non-administrator execution identity with restricted token/privilege handling, ACL-scoped workspace access, process-tree/job-object containment, environment-secret minimization and reliable cancellation.
-- Treat a workspace approval as file access only; command execution requires a separate explicit execution grant and a fresh write-lock check at dispatch.
-- Add security acceptance tests proving a worker command cannot write outside its granted workspace, access coordinator/service secrets, survive cancellation, or execute after grant expiry/revocation.
+**Phase 4C — Controlled remote execution (read-only implemented; writeback pending)**
+- Added coordinator-owned fleet_remote_execution_grants and fleet_remote_execution_jobs. A separate execution grant is bound to one approved worker, one live main-side workspace approval, one MCP session, an exact list of absolute .exe paths, a maximum runtime and a short grant lifetime.
+- Added coordinator-signed, node-bound, short-lived execution-task envelopes over the existing authenticated LAN mTLS and signed HTTPS relay heartbeat paths. The worker verifies the coordinator signature, target node, expiry, exact executable allowlist, argument bounds and read-only workspace policy before launch.
+- Added a per-job AppContainer runner. It verifies TokenIsAppContainer, an empty capability set and Low integrity before resuming the suspended process. The workspace is granted read/execute only; private temp/profile directories are separately writable. The child receives a minimal environment, no inherited handles except stdin/stdout/stderr, no network capabilities, and a Job Object with process-count, memory, CPU-time and kill-on-close limits.
+- Stdout/stderr are captured through pipes with a combined 64 KiB ceiling. Timeout, cancellation and output overflow terminate the process job. The worker continues heartbeats while a job runs, returns device-signed results and caches completed job IDs to prevent replay.
+- Added MCP tools: grant_remote_execution, remote_execute, get_remote_execution_job, cancel_remote_execution, list_remote_execution_grants and revoke_remote_execution. Every grant and job is audited and remains subordinate to the live workspace approval and coordinator policy.
+- Shell/script-host executables are denied. The exact executable path must be allowlisted and must reside inside the approved workspace or a trusted Windows/Program Files directory; a workspace approval alone never authorizes execution.
+- Writable remote execution is explicitly rejected. The current AppContainer is read-only against the approved workspace; staged workspace writeback, pytest workflows that need to modify project files and desktop/process control remain pending.
+- Automated Windows tests verify AppContainer token/Low integrity, no network loopback, inability to read service-state files or change workspace ACLs, bounded output, cancellation, shell denial, signed task/result verification, replay handling, grant revocation and heartbeat dispatch.
+- The Node Agent service itself remains LocalSystem. The child token is a Windows AppContainer derived from that service token, not a separately provisioned local user account; the child is checked for AppContainer state, zero capabilities and Low integrity before resume. Do not describe this as a separate non-admin logon account.
+- Do not treat this as production acceptance yet: validate the actual installed service-origin token on a secondary PC, process-tree descendant termination, grant expiry/revocation during a live job, LAN/relay operation and independent Windows security review.
 
-**Phase 4D — GPU workload orchestration (pending)**
-- Add GPU capacity-aware routing, ComfyUI submission/progress/cancellation and bounded artifact retrieval.
+**Phase 4D — GPU workload orchestration (in progress)**
+- Implemented `src/remote_builder_mcp/gpu_scheduler.py` and the `select_gpu_node` MCP tool. The coordinator ranks online, trusted nodes using signed worker telemetry no older than 60 seconds; the main node samples its own GPU telemetry on demand.
+- Selection supports minimum free VRAM, GPU-name matching, exact node targeting, maximum GPU utilization and maximum temperature. Invalid, stale, malformed or unavailable telemetry does not qualify a device. Selection is read-only and does not reserve capacity.
+- Automated tests cover ranking, stale/offline/untrusted rejection, resource filters, exact node targeting and invalid requirements.
+- Still required: reservation/queue semantics to avoid concurrent overcommit, approved ComfyUI workflow-template registration, signed submit/status/cancel task envelopes, bounded artifact retrieval, grant/policy enforcement for every operation, and physical GPU-worker acceptance.
 
 - Enforce workspace grants, per-node permissions, write locks, job expiry, cancellation and audit for every future operation.
 
@@ -832,4 +841,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phases 1–4B are implemented in code and covered by automated tests, including a TLS 1.3 task/result integration test. Production Authenticode signing, physical three-PC LAN/relay acceptance and independent security review remain pending. Arbitrary remote command execution and GPU workload orchestration remain disabled until their later phases and security release gates are complete.
+**Implementation boundary:** Phases 1–4C read-only execution are implemented in code and covered by automated tests. Phase 4D is partially implemented: GPU capacity selection is available, but ComfyUI workload lifecycle, reservations and artifact retrieval are not. Writable remote execution, Phase 5 updates/recovery and Phase 6 full security acceptance are not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Unrestricted shell execution remains prohibited.

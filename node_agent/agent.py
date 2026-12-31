@@ -1,4 +1,4 @@
-"""Persistent Robist secondary-node agent service (signed telemetry only; no job execution)."""
+"""Persistent Robist worker agent with signed telemetry and isolated approved jobs."""
 from __future__ import annotations
 
 import base64
@@ -21,6 +21,7 @@ from cryptography.x509.oid import NameOID
 
 from node_agent.telemetry import collect_telemetry
 from node_agent.file_dispatch import execute_signed_file_task
+from node_agent.execution_dispatch import ExecutionRunner
 
 
 def state_dir() -> Path:
@@ -56,7 +57,8 @@ def _load_identity(path: Path):
 
 def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: str,
                      coordinator_cert: x509.Certificate, state_path: Path,
-                     file_result: dict | None = None) -> dict | None:
+                     file_result: dict | None = None,
+                     execution_runner: ExecutionRunner | None = None) -> dict | None:
     now = int(time.time())
     nonce = os.urandom(24).hex()
     telemetry = collect_telemetry()
@@ -66,6 +68,12 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
     }
     if file_result is not None:
         message["file_result"] = file_result
+    execution_result = execution_runner.peek_result() if execution_runner else None
+    active_execution_job_id = execution_runner.active_job_id if execution_runner else None
+    if execution_result is not None:
+        message["execution_result"] = execution_result
+    if active_execution_job_id:
+        message["active_execution_job_id"] = active_execution_job_id
     signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
     payload = {**message, "certificate_pem": cert_pem, "signature_b64": signature}
     request = urllib.request.Request(
@@ -87,6 +95,13 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
             or signed.get("node_id") != node_id or signed.get("nonce") != nonce
             or signed.get("status") != "approved" or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
         raise RuntimeError("Coordinator heartbeat response identity/status mismatch.")
+    if execution_runner and execution_result is not None:
+        execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
+    if execution_runner and signed.get("cancel_execution_job_id"):
+        execution_runner.cancel(str(signed["cancel_execution_job_id"]))
+    execution_task = signed.get("execution_task")
+    if execution_runner and execution_task:
+        execution_runner.start(execution_task)
     task = signed.get("file_task")
     return execute_signed_file_task(
         task, node_id=node_id, coordinator_certificate=coordinator_cert,
@@ -155,7 +170,8 @@ def _temporary_worker_key(state_path: Path, key: Ed25519PrivateKey) -> Path:
 
 
 def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25519PrivateKey,
-                 cert: x509.Certificate, ca_cert: x509.Certificate, coordinator_cert: x509.Certificate) -> bool:
+                 cert: x509.Certificate, ca_cert: x509.Certificate, coordinator_cert: x509.Certificate,
+                 execution_runner: ExecutionRunner | None = None) -> bool:
     endpoint = _discover_lan(str(state["coordinator_id"]))
     if not endpoint:
         return False
@@ -200,12 +216,22 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
             }
             if pending_file_result is not None:
                 message["file_result"] = pending_file_result
+            execution_result = execution_runner.peek_result() if execution_runner else None
+            active_execution_job_id = execution_runner.active_job_id if execution_runner else None
+            if execution_result is not None:
+                message["execution_result"] = execution_result
+            if active_execution_job_id:
+                message["active_execution_job_id"] = active_execution_job_id
             signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
             wire_payload = {
                 "timestamp": now, "nonce": nonce, "signature_b64": signature, "telemetry": telemetry,
             }
             if pending_file_result is not None:
                 wire_payload["file_result"] = pending_file_result
+            if execution_result is not None:
+                wire_payload["execution_result"] = execution_result
+            if active_execution_job_id:
+                wire_payload["active_execution_job_id"] = active_execution_job_id
             writer.write(json.dumps(wire_payload, separators=(",", ":")).encode("utf-8") + b"\n")
             writer.flush()
             line = reader.readline(3 * 1024 * 1024 + 1)
@@ -222,6 +248,13 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
                     or signed.get("status") != "approved" or signed.get("connection_path") != "lan"
                     or abs(int(signed.get("timestamp", 0)) - int(time.time())) > 60):
                 raise RuntimeError("Main coordinator LAN heartbeat acknowledgement is invalid.")
+            if execution_runner and execution_result is not None:
+                execution_runner.acknowledge_result(str(execution_result.get("envelope", {}).get("job_id", "")))
+            if execution_runner and signed.get("cancel_execution_job_id"):
+                execution_runner.cancel(str(signed["cancel_execution_job_id"]))
+            execution_task = signed.get("execution_task")
+            if execution_runner and execution_task:
+                execution_runner.start(execution_task)
             task = signed.get("file_task")
             pending_file_result = execute_signed_file_task(
                 task, node_id=state["node_id"], coordinator_certificate=coordinator_cert,
@@ -237,6 +270,10 @@ def run_agent(stop_event: threading.Event) -> None:
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(message)s")
     logger = logging.getLogger("robist.node_agent")
     state, key, cert, ca_cert, coordinator_cert = _load_identity(path)
+    execution_runner = ExecutionRunner(
+        node_id=str(state["node_id"]), coordinator_certificate=coordinator_cert,
+        worker_key=key, state_dir=path,
+    )
     logger.info("Node Agent started for node %s", state.get("node_id"))
     if state.get("status") != "approved":
         raise RuntimeError("This worker is not approved.")
@@ -257,7 +294,7 @@ def run_agent(stop_event: threading.Event) -> None:
     pending_file_result = None
     while not stop_event.is_set():
         try:
-            if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert):
+            if _lan_session(stop_event, path, state, key, cert, ca_cert, coordinator_cert, execution_runner):
                 delay = 3.0
                 continue
         except Exception as exc:
@@ -265,7 +302,7 @@ def run_agent(stop_event: threading.Event) -> None:
         try:
             pending_file_result = _relay_heartbeat(
                 coordinator_url, state["node_id"], key, cert_pem, coordinator_cert,
-                path, pending_file_result,
+                path, pending_file_result, execution_runner,
             )
             delay = 10.0
             stop_event.wait(15.0)

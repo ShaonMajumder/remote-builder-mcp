@@ -725,8 +725,10 @@ def verify_worker_heartbeat(
     connection_path: str = "relay",
     telemetry: dict[str, Any] | None = None,
     file_result: dict[str, Any] | None = None,
+    execution_result: dict[str, Any] | None = None,
+    active_execution_job_id: str | None = None,
 ) -> dict[str, Any]:
-    """Authenticate a worker heartbeat, telemetry and optional signed file-job result."""
+    """Authenticate worker heartbeat, telemetry and signed task results."""
     now = int(time.time())
     if abs(now - int(timestamp)) > 60:
         raise FleetSecurityError("Heartbeat timestamp is outside the permitted window.")
@@ -761,6 +763,12 @@ def verify_worker_heartbeat(
             message["telemetry"] = telemetry
         if file_result is not None:
             message["file_result"] = file_result
+        if execution_result is not None:
+            message["execution_result"] = execution_result
+        if active_execution_job_id is not None:
+            if not isinstance(active_execution_job_id, str) or not active_execution_job_id or len(active_execution_job_id) > 128:
+                raise FleetSecurityError("Active execution job identifier is malformed.")
+            message["active_execution_job_id"] = active_execution_job_id
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -826,8 +834,19 @@ def verify_worker_heartbeat(
     if file_result is not None:
         from . import fleet_file_ops
         fleet_file_ops.accept_result(db_path, node_id, file_result)
-    from . import fleet_file_ops
-    file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
+    if execution_result is not None:
+        from . import fleet_execution
+        fleet_execution.accept_result(db_path, node_id, execution_result)
+    from . import fleet_file_ops, fleet_execution
+    file_task = None
+    execution_task = None
+    cancel_execution_job_id = None
+    if active_execution_job_id:
+        cancel_execution_job_id = fleet_execution.get_cancel_request(db_path, node_id, active_execution_job_id)
+    else:
+        file_task = fleet_file_ops.claim_next_task(db_path, identity_dir, node_id)
+        if file_task is None:
+            execution_task = fleet_execution.claim_next_task(db_path, identity_dir, node_id)
     signed_response = {
         "protocol": "robist-fleet-heartbeat-ack-v1",
         "node_id": node_id,
@@ -836,6 +855,8 @@ def verify_worker_heartbeat(
         "status": "approved",
         "connection_path": connection_path,
         "file_task": file_task,
+        "execution_task": execution_task,
+        "cancel_execution_job_id": cancel_execution_job_id,
     }
     signature = identity["identity_key"].sign(_canonical(signed_response))
     return {

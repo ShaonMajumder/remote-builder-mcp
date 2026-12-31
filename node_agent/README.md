@@ -20,6 +20,8 @@ The secondary PC runs a lightweight Windows service. It does not run another MCP
 
 The service runs as LocalSystem and stores its protected identity under `%ProgramData%\Robist\NodeAgent`. The installer does not copy the user-scoped DPAPI ciphertext unchanged: it decrypts it in the elevated user context and re-protects the key with machine-scope DPAPI before service startup. ProgramData ACLs are restricted to SYSTEM and Administrators.
 
+The Node Agent service itself remains LocalSystem for machine-level service, transport and workspace ACL management. A remote executable is not resumed as an unrestricted service process: the worker creates a per-job AppContainer token, verifies TokenIsAppContainer, an empty capability set and Low integrity, then gives that token read/execute access to the approved workspace and write access only to its private temporary profile. This is a restricted token derived by Windows from the service process; the installed LocalSystem-origin token and broker/service attack surface still require independent validation on a secondary PC before production rollout. Writable workspace execution remains disabled.
+
 ## Transport
 
 - LAN-first discovery uses mDNS/DNS-SD service `_robist-builder._tcp.local.`.
@@ -28,8 +30,9 @@ The service runs as LocalSystem and stores its protected identity under `%Progra
 - Heartbeat interval is 15 seconds; the main registry marks a worker offline after 45 seconds without an authenticated heartbeat.
 - Each heartbeat carries a bounded CPU, RAM, disk, NVIDIA GPU and process-resource snapshot. The worker Ed25519 signature covers the complete telemetry payload; the main coordinator validates and stores it before exposing it to MCP/dashboard clients.
 - Telemetry is capped at 8 KiB, with up to eight disks, eight GPUs and ten process summaries. Process command lines, environment variables and file contents are not collected.
-- Phase 4B enables only coordinator-signed, expiring file tasks (tree/search/read/write/edit/diff) over the existing LAN mTLS or signed relay heartbeat. Each task is bound to a worker node and a main-side session-scoped workspace grant; the worker returns a device-signed result. Worker path confinement and replay caching are enforced locally.
-- Arbitrary remote commands, pytest, desktop/process control and GPU jobs remain disabled. The main coordinator remains the only authorization authority; the worker never accepts inbound unauthenticated requests.
+- Phase 4B enables coordinator-signed, expiring file tasks (tree/search/read/write/edit/diff) over the existing LAN mTLS or signed relay heartbeat. Each task is bound to a worker node and a main-side session-scoped workspace grant; the worker returns a device-signed result. Worker path confinement and replay caching are enforced locally.
+- Phase 4C enables exact-executable, read-only jobs only after a separate main-side execution grant. The worker verifies the coordinator-signed task and runs it in a per-job AppContainer with no capabilities, Low integrity, a read-only workspace ACL, a private writable temp/profile area, a Job Object process tree, timeout/cancellation and a 64 KiB combined output limit. The token is checked before the process is resumed; local service-state files, workspace ACL changes and loopback networking are denied by tests.
+- Shell/script-host executables are denied. Allowlisted executables must reside inside the approved workspace or a trusted Windows/Program Files directory. Writable execution and project-mutating pytest workflows remain disabled until isolated workspace writeback is implemented. GPU jobs, desktop/process control and signed update execution are pending. The main coordinator remains the only authorization authority; the worker never accepts inbound unauthenticated requests.
 
 ## Build and signing
 
@@ -52,4 +55,4 @@ For production Authenticode signing, provision an organization-issued code-signi
 - Physical installation/service lifecycle and the initial three-PC acceptance run have not yet been completed.
 - A production Authenticode signature is blocked on the organization's code-signing certificate.
 - The coordinator still uses the explicit SHA-256 first-trust ceremony until the offline Robist trust-root signing ceremony is completed.
-- Remote execution is intentionally disabled; only authenticated status/heartbeat traffic is enabled.
+- Controlled read-only execution is implemented in code but has not been accepted on an installed secondary service; writable execution, GPU jobs, desktop/process control and independent security review remain pending.

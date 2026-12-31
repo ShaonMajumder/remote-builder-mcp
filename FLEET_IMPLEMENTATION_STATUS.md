@@ -12,8 +12,8 @@ Last updated: 2026-12-31
 | Phase 3 — Secure connectivity | Implemented in code | Three-PC LAN/relay acceptance |
 | Phase 4A — Hardware and health telemetry | Implemented in code | Validate on installed GPU PC and work laptop |
 | Phase 4B — Remote file operations | Implemented in code | Physical LAN/relay worker acceptance, race/expiry hardening and security review pending |
-| Phase 4C — Controlled remote execution | Pending | Non-admin execution identity, workspace ACL isolation, process-tree containment and security acceptance |
-| Phase 4D — GPU workload orchestration | Pending | Full implementation |
+| Phase 4C — Controlled remote execution | Read-only implementation in code | Writable workspace staging/writeback, physical worker acceptance, installed-service token validation and independent security review |
+| Phase 4D — GPU workload orchestration | In progress | GPU capacity selection implemented; ComfyUI job lifecycle, reservations and artifact retrieval pending |
 | Phase 5 — Updates and lifecycle | Pending | Full implementation |
 | Phase 6 — Security acceptance | Pending | Full release gate |
 
@@ -63,7 +63,29 @@ Last updated: 2026-12-31
 - Added MCP tools: `grant_remote_workspace`, `list_remote_workspace_grants`, `revoke_remote_workspace`, `remote_file_tree`, `remote_file_search`, `remote_file_read`, `remote_file_write`, `remote_file_edit` and `remote_file_diff`.
 - Write operations revalidate the underlying local workspace approval and global write lock before queuing. Remote jobs have bounded wait times and explicit timeout/failure states.
 - Added signed task/result, tamper, wrong-node, grant revocation, write-lock and TLS 1.3 dispatch integration tests.
-- Physical worker acceptance over LAN and relay remains pending; Phase 4C arbitrary command execution is still disabled.
+- Physical worker acceptance over LAN and relay remains pending. Phase 4C now provides explicit read-only exact-executable jobs in a verified no-capability, Low-integrity AppContainer; unrestricted shells and workspace writes remain disabled.
+
+### Phase 4C — Controlled remote execution (read-only implementation in code)
+
+- Added coordinator-owned fleet_remote_execution_grants and fleet_remote_execution_jobs. A separate execution grant is bound to one approved worker, one live main-side workspace approval, one MCP session, an exact list of absolute executable paths, a maximum runtime and a short grant lifetime.
+- Added coordinator-signed, node-bound, short-lived execution tasks over LAN mTLS and signed HTTPS relay heartbeats. The worker validates the coordinator signature, target node, expiry, exact executable allowlist, bounded arguments and read-only workspace policy.
+- Added a per-job AppContainer runner. It verifies the Windows token is an AppContainer with no capabilities and Low integrity before resuming the suspended process. The approved workspace is read/execute only; private temp/profile directories are separately writable.
+- The child receives a minimal environment and only standard input/output/error handles. A Windows Job Object enforces process-count, memory and CPU-time limits and kills the process tree on cancellation/close.
+- Stdout/stderr are drained through pipes with a combined 64 KiB ceiling. Timeout, cancellation and output overflow terminate the job. The worker continues heartbeats while execution runs, signs results with its device key and caches completed job IDs for replay safety.
+- Added MCP tools: grant_remote_execution, remote_execute, get_remote_execution_job, cancel_remote_execution, list_remote_execution_grants and revoke_remote_execution.
+- Shell/script-host executables are denied; exact executable paths must be explicitly allowlisted. Workspace approval alone never authorizes execution.
+- Writable execution grants are explicitly rejected until staged workspace writeback is implemented and tested. Remote pytest workflows that need to modify project files, desktop/process control and GPU jobs remain pending.
+- Automated Windows tests cover AppContainer token/Low integrity, no loopback network, inability to read service-state files or change workspace ACLs, bounded output, cancellation, shell denial, signed task/result verification, replay handling, grant revocation and heartbeat dispatch.
+- Physical acceptance on the installed secondary service, descendant-process termination, expiry/revocation during a live job, LAN/relay operation and independent Windows security review remain release gates.
+
+### Phase 4D — GPU capacity-aware selection (initial slice)
+
+- Added `src/remote_builder_mcp/gpu_scheduler.py` and MCP tool `select_gpu_node`.
+- Ranks online, trusted GPUs using telemetry no older than 60 seconds; samples the main PC's GPU telemetry on demand.
+- Supports minimum free VRAM, GPU model substring, exact node ID, maximum utilization and maximum temperature filters.
+- Stale, malformed, missing or untrusted telemetry is not treated as available capacity.
+- This is a read-only recommendation: it does not reserve capacity or submit a ComfyUI workflow.
+- Five focused scheduler tests pass.
 
 ## Not complete / release blockers
 
@@ -72,9 +94,20 @@ Last updated: 2026-12-31
 - Physical installation and service start/stop/recovery on the GPU PC and work laptop have not been performed.
 - The direct LAN mTLS and relay paths still need a real three-PC network acceptance run, firewall/mDNS validation, sleep/resume and main-node restart testing.
 - Phase 4A telemetry has automated coverage but has not yet been validated on the two physical secondary PCs.
-- Phase 4B remote file operations are implemented in code; physical secondary-PC LAN/relay acceptance remains pending. Phase 4C command execution is intentionally disabled until a non-administrator execution identity, workspace ACL confinement, process-tree containment and secret minimization are implemented and tested. Pytest, desktop/process control and GPU workload execution are not enabled.
+- Phase 4B remote file operations and Phase 4C controlled read-only execution are implemented in code; physical secondary-PC LAN/relay acceptance remains pending. Phase 4C verifies a no-capability, Low-integrity AppContainer token, denies workspace writes and service-state reads, blocks loopback networking, bounds output and supports cancellation. Writable execution remains disabled until isolated workspace staging/writeback is implemented. The installed service-token ancestry, descendant-process termination, expiry/revocation during a live job and independent Windows security review still require acceptance. Mutating pytest, desktop/process control and GPU workload execution are not enabled.
+- Phase 4D remains incomplete: no GPU reservation/queue semantics, approved ComfyUI workflow registry, signed submit/progress/cancel protocol, bounded artifact retrieval or physical GPU-worker acceptance.
 - No signed update/rollback, certificate renewal or unattended re-pair workflow.
 - No full security acceptance suite or independent review.
+
+## Validation
+
+- Full suite after Phase 4D scheduler: 53 tests passed; 1 skipped because symlink creation is unavailable in this environment.
+- Python compilation passed for the fleet coordinator, transport, server, agent, execution and GPU scheduler modules.
+- git diff --check passed.
+- MCP server import verified the Phase 4C execution tools and the Phase 4D `select_gpu_node` tool are registered (39 tools total).
+- TLS 1.3 integration verified file-task dispatch followed by signed execution-task dispatch and worker-signed result acceptance over the existing mTLS channel.
+- Windows AppContainer tests verified AppContainer token state, zero capabilities, Low integrity, loopback network denial, service-state read denial, workspace ACL modification denial, 64 KiB output ceiling, cancellation and cleanup.
+- The PyInstaller archive was inspected to verify the execution runtime and dispatch modules are packaged and the diagnostic probe is excluded.
 
 ## Build artifacts
 
@@ -83,10 +116,10 @@ Existing development artifacts:
 - `dist/RobistNodeSetup.exe`
 - `dist/build-info.json`
 
-**Rebuilt for Phase 4B on 2026-12-31:** `RobistNodeAgent.exe` (18,457,535 bytes) and `RobistNodeSetup.exe` (34,930,203 bytes). `dist/build-info.json` records SHA-256 hashes and `unsigned-development-build`. The packaged agent's service CLI usage was smoke-tested. Do not treat these as production-trusted installers until Authenticode signing is completed.
+**Rebuilt for Phase 4C on 2026-12-31:** `RobistNodeAgent.exe` (18,485,423 bytes) and `RobistNodeSetup.exe` (34,957,869 bytes). Agent SHA-256: `2BDE31A9E96396D8D5B8490C8113A75EC996C4061A83CA0BDB91B12304334886`. Installer SHA-256: `F2CB57D98E3BD5C0BCC082DF2EDFA77C8B1F6D8F918FB89EB4E57D320F4D6549`. `dist/build-info.json` records both hashes and `unsigned-development-build`. The packaged agent archive contains `node_agent.appcontainer_runtime`, `node_agent.execution` and `node_agent.execution_dispatch`, and excludes the diagnostic AppContainer probe. The service CLI usage was smoke-tested. Do not treat these as production-trusted installers until Authenticode signing and physical worker acceptance are complete.
 
 ## Security boundary
 
-Discovery never authorizes a node. A worker becomes Online only after authenticated mTLS or a signed relay heartbeat accepted by the main coordinator. Telemetry and file-operation results are signed by the worker identity and validated by the coordinator before storage. Enrollment approval grants identity/connectivity only; remote file access additionally requires an active session-scoped workspace grant backed by a main-side workspace approval. The main PC remains authoritative for trust, policy and revocation.
+Discovery never authorizes a node. A worker becomes Online only after authenticated mTLS or a signed relay heartbeat accepted by the main coordinator. Telemetry, file-operation results and remote execution results are signed by the worker identity and validated by the coordinator before storage. Enrollment approval grants identity/connectivity only; remote file access and executable invocation each require separate active session-scoped grants backed by a main-side workspace approval. The main PC remains authoritative for trust, policy, cancellation and revocation. Phase 4C execution is read-only and isolated in a no-capability Low-integrity AppContainer; the service remains LocalSystem and installed-service token ancestry still requires independent review.
 
-See `AGENT-fleet-phase4a-telemetry.md`, `AGENT-fleet-phase4b-remote-file-ops.md`, `AGENT-fleet-phase4c-security-gate.md`, `AGENT-fleet-phase2-packaging-phase3-transport.md`, `AGENT-fleet-phase2-enrollment.md`, `node_agent/README.md` and `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`.
+See `AGENT-fleet-phase4a-telemetry.md`, `AGENT-fleet-phase4b-remote-file-ops.md`, `AGENT-fleet-phase4c-security-gate.md`, `AGENT-fleet-phase4c-controlled-execution.md`, `AGENT-fleet-phase4d-gpu-scheduling.md`, `AGENT-fleet-phase2-packaging-phase3-transport.md`, `AGENT-fleet-phase2-enrollment.md`, `node_agent/README.md` and `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`.

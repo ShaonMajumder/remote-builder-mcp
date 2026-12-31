@@ -6,7 +6,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path $Python)) { throw "Project virtualenv missing: $Python" }
-& $Python -m PyInstaller --noconfirm --clean --onefile --noconsole --name RobistNodeAgent --paths $Root --hidden-import win32timezone --hidden-import servicemanager --hidden-import win32service --hidden-import win32serviceutil --hidden-import win32event --collect-submodules node_agent node_agent\service.py
+& $Python -m PyInstaller --noconfirm --clean --onefile --noconsole --name RobistNodeAgent --paths $Root --hidden-import win32timezone --hidden-import servicemanager --hidden-import win32service --hidden-import win32serviceutil --hidden-import win32event --collect-submodules node_agent --exclude-module node_agent._appcontainer_probe node_agent\service.py
 if ($LASTEXITCODE -ne 0) { throw "RobistNodeAgent build failed." }
 $AgentExe = Join-Path $Root "dist\RobistNodeAgent.exe"
 if (-not (Test-Path $AgentExe)) { throw "Agent executable was not produced." }

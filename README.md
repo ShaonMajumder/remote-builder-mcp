@@ -2,7 +2,7 @@
 
 ## Architecture proposals
 
-- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- main-PC-controlled fleet architecture. Phase 1 and enrollment are implemented; secondary Windows service packaging, LAN TLS 1.3 mTLS, mDNS discovery and signed HTTPS relay heartbeats are now implemented in code. Production Authenticode signing and physical fleet acceptance remain pending; remote execution is disabled.
+- [Multi-Node Fleet Architecture](docs/MULTI_NODE_FLEET_ARCHITECTURE.md) -- main-PC-controlled fleet architecture. Phases 1-4C read-only controlled execution are implemented in code. Writable remote execution, GPU orchestration, lifecycle updates, production Authenticode signing and physical fleet acceptance remain pending.
 
 
 
@@ -267,6 +267,10 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 | `remote_file_tree` / `remote_file_search` | Remote read grant | Browse a worker workspace |
 | `remote_file_read` / `remote_file_diff` | Remote read grant | Read a bounded UTF-8 file or preview a diff on a worker |
 | `remote_file_write` / `remote_file_edit` | Remote write grant + global write lock off | Write or edit a worker file |
+| `grant_remote_execution` | Separate execution grant + live workspace approval | Allowlist exact worker executable paths for read-only sandboxed jobs |
+| `remote_execute` | Execution grant | Run one allowlisted executable in a no-network AppContainer; workspace remains read-only |
+| `get_remote_execution_job` / `cancel_remote_execution` | Session-scoped job | Inspect or cancel a remote execution job |
+| `list_remote_execution_grants` / `revoke_remote_execution` | Session-scoped grant | Inspect or revoke execution grants |
 
 | `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
 
@@ -308,11 +312,13 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 After deploying this update, restart the main PC's existing `start.bat` once so the new LAN transport listener starts. From the main PC's tray dashboard, open **Nodes > Add Computer** and export the 10-minute, single-use invitation. Copy the invitation and `dist/RobistNodeSetup.exe` to the secondary Windows PC. Double-click the installer, select the invitation, verify the full SHA-256 coordinator fingerprint shown on the main dashboard, and approve the pending node from the main PC. The installer migrates the worker key to machine-scope DPAPI and installs the automatic Windows service. See [node_agent/README.md](node_agent/README.md) for build and installation details.
 
-The main PC advertises `_robist-builder._tcp.local.` and accepts direct TLS 1.3 mTLS worker sessions on TCP 8766. If LAN is unavailable, the agent uses signed heartbeat messages through `POST /fleet/relay/heartbeat` over the existing HTTPS Cloudflare route. The relay uses end-to-end application signatures because Cloudflare terminates edge TLS. Heartbeats update online/offline status and carry coordinator-signed file tasks plus worker-signed results. Phase 4B remote file operations are available only through explicit per-node grants backed by a live MCP workspace approval. Arbitrary remote commands and pytest remain disabled until a separate non-administrator execution identity, workspace ACL confinement and process-tree containment are implemented; desktop control and GPU workload execution are also pending.
+The main PC advertises `_robist-builder._tcp.local.` and accepts direct TLS 1.3 mTLS worker sessions on TCP 8766. If LAN is unavailable, the agent uses signed heartbeat messages through `POST /fleet/relay/heartbeat` over the existing HTTPS Cloudflare route. The relay uses end-to-end application signatures because Cloudflare terminates edge TLS. Heartbeats update online/offline status and carry coordinator-signed file/execution tasks plus worker-signed results. Phase 4B file operations and Phase 4C read-only executable jobs are available only through separate explicit per-node grants backed by a live MCP workspace approval. Execution uses a verified no-capability, Low-integrity AppContainer with read-only workspace access, bounded output, timeout and cancellation; shell/script-host executables are denied. Writable execution, project-mutating pytest workflows, desktop/process control and GPU workload execution remain pending.
 
 For remote file access, first call `approve_workspace` for the main-side project and retain its `approval_id` and `session_id`. Then call `grant_remote_workspace` with the target `node_id`, the approved local folder, and the absolute folder path on the worker. Use the returned `grant_id` with `remote_file_tree`, `remote_file_search`, `remote_file_read`, `remote_file_diff`, `remote_file_write` or `remote_file_edit`. Write operations require a write-enabled approval and the main dashboard's global write lock to be off. Grants are session-scoped and can be revoked with `revoke_remote_workspace`.
 
-`RobistNodeSetup.exe` and `RobistNodeAgent.exe` currently build as unsigned development artifacts. Production Authenticode signing requires an organization-issued code-signing certificate; do not distribute these as production-trusted installers until signed and verified.
+For controlled read-only execution, first call `approve_workspace` on the main PC and retain its `approval_id` and `session_id`. Then call `grant_remote_execution` with the worker `node_id`, approved local folder, absolute worker workspace path, and an explicit `allowed_executables` list containing exact absolute `.exe` paths on that worker. Executables must live inside the approved workspace or a trusted Windows/Program Files directory. Keep `allow_write=false`. Use `remote_execute` with the returned `grant_id`, exact executable and argument array; poll with `get_remote_execution_job`, cancel with `cancel_remote_execution`, and revoke with `revoke_remote_execution`. Do not pass shell commands or use `cmd.exe`, PowerShell, or script-host executables. The AppContainer has no network capabilities, read-only workspace access and a 64 KiB combined output ceiling. Writable execution is intentionally rejected until staged workspace writeback is designed and tested.
+
+`RobistNodeSetup.exe` and `RobistNodeAgent.exe` currently build as unsigned development artifacts. Production Authenticode signing requires an organization-issued code-signing certificate; do not distribute these as production-trusted installers until signed and verified. Physical worker LAN/relay acceptance and independent security review are also pending.
 
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from . import fleet, fleet_file_ops, fleet_security, fleet_transport
+from . import fleet, fleet_execution, fleet_file_ops, fleet_security, fleet_transport, gpu_scheduler
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -1444,6 +1444,30 @@ def get_fleet_telemetry(node_id: str = "") -> dict[str, Any]:
 
 
 @mcp.tool()
+def select_gpu_node(
+    min_free_vram_mib: float = 0,
+    gpu_name: str = "",
+    node_id: str = "",
+    max_utilization_percent: float = 95,
+    max_temperature_c: float = 85,
+) -> dict[str, Any]:
+    """Select an online trusted GPU worker using fresh VRAM, utilization and temperature telemetry.
+
+    This is a read-only scheduling recommendation. It does not submit a ComfyUI
+    workflow or reserve GPU capacity.
+    """
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    return gpu_scheduler.select_gpu_node(
+        DB_PATH,
+        min_free_vram_mib=min_free_vram_mib,
+        gpu_name=gpu_name,
+        node_id=node_id,
+        max_utilization_percent=max_utilization_percent,
+        max_temperature_c=max_temperature_c,
+    )
+
+
+@mcp.tool()
 def node_health_check(node_id: str) -> dict[str, Any]:
     """Check local health or report remote worker health from fresh signed telemetry."""
     fleet.ensure_local_node(DB_PATH, BASE_DIR)
@@ -1593,6 +1617,99 @@ def revoke_remote_workspace(grant_id: str, session_id: str) -> dict[str, Any]:
     """Revoke a remote workspace grant and cancel outstanding jobs."""
     result = fleet_file_ops.revoke_grant(DB_PATH, grant_id, session_id)
     _audit_log("revoke_remote_workspace", "revoked", grant_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
+def grant_remote_execution(
+    node_id: str, local_rel_path: str, remote_root: str, approval_id: str,
+    session_id: str, allowed_executables: list[str], allow_write: bool = False,
+    max_timeout_seconds: int = 180, ttl_seconds: int = 3600,
+) -> dict[str, Any]:
+    """Create a separate execution grant with an exact worker executable allowlist."""
+    if allow_write and _is_write_locked():
+        raise PermissionError("The global write lock is enabled.")
+    _target, approved_root = _require_approved_workspace(
+        "grant_remote_execution", local_rel_path, approval_id, session_id, require_write=allow_write
+    )
+    grant = fleet_execution.create_grant(
+        DB_PATH, node_id=node_id, remote_root=remote_root, local_root=str(approved_root),
+        local_approval_id=approval_id, session_id=session_id,
+        allowed_executables=allowed_executables, allow_write=allow_write,
+        max_timeout_seconds=max_timeout_seconds, ttl_seconds=ttl_seconds,
+    )
+    _audit_log("grant_remote_execution", "granted", remote_root, approval_id, session_id,
+               f"node_id={node_id} grant_id={grant['grant_id']} allow_write={int(allow_write)}")
+    return grant
+
+
+@mcp.tool()
+def remote_execute(
+    node_id: str, grant_id: str, session_id: str, executable: str,
+    argv: list[str], timeout_seconds: int = 180, wait_seconds: int = 45,
+) -> dict[str, Any]:
+    """Run one allowlisted executable in a no-network AppContainer under an execution grant."""
+    grant = fleet_execution.get_grant(DB_PATH, grant_id, session_id)
+    if grant["node_id"] != node_id:
+        raise PermissionError("Execution grant belongs to a different worker.")
+    if grant["allow_write"] and _is_write_locked():
+        raise PermissionError("Remote execution writes are paused by the global write-lock kill switch.")
+    _require_approved_workspace(
+        "remote_execute", str(grant["local_root"]), str(grant["local_approval_id"]),
+        session_id, require_write=bool(grant["allow_write"]),
+    )
+    job = fleet_execution.enqueue_job(
+        DB_PATH, node_id=node_id, grant_id=grant_id, session_id=session_id,
+        executable=executable, argv=argv, timeout_seconds=timeout_seconds,
+        write_locked=_is_write_locked(),
+    )
+    _audit_log("remote_execute", "queued", grant["remote_root"], grant["local_approval_id"], session_id,
+               f"node_id={node_id} job_id={job['job_id']} executable={Path(executable).name}")
+    result = fleet_execution.wait_for_job(DB_PATH, job["job_id"], session_id, wait_seconds)
+    _audit_log("remote_execute", result["status"], grant["remote_root"], grant["local_approval_id"], session_id,
+               f"node_id={node_id} job_id={job['job_id']}")
+    return result
+
+
+@mcp.tool()
+def get_remote_execution_job(job_id: str, session_id: str) -> dict[str, Any]:
+    """Get the status and bounded output of an execution job owned by this MCP session."""
+    return fleet_execution.get_job(DB_PATH, job_id, session_id)
+
+
+@mcp.tool()
+def cancel_remote_execution(job_id: str, session_id: str) -> dict[str, Any]:
+    """Cancel a queued or running execution job on its explicitly targeted worker."""
+    result = fleet_execution.cancel_job(DB_PATH, job_id, session_id)
+    _audit_log("cancel_remote_execution", result["status"], job_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
+def list_remote_execution_grants(session_id: str) -> list[dict[str, Any]]:
+    """List remote execution grants owned by this MCP session."""
+    if not session_id.strip():
+        raise ValueError("session_id is required.")
+    fleet_execution.ensure_schema(DB_PATH)
+    with fleet_security._db(DB_PATH) as conn:
+        rows = conn.execute(
+            """SELECT grant_id,node_id,remote_root,local_root,local_approval_id,
+                      allowed_executables_json,allow_write,max_timeout_seconds,
+                      created_at,expires_at,revoked_at
+               FROM fleet_remote_execution_grants WHERE session_id=? ORDER BY created_at DESC""",
+            (session_id,),
+        ).fetchall()
+    return [
+        {**dict(row), "allowed_executables": json.loads(row["allowed_executables_json"])}
+        for row in rows
+    ]
+
+
+@mcp.tool()
+def revoke_remote_execution(grant_id: str, session_id: str) -> dict[str, Any]:
+    """Revoke an execution grant and cancel its outstanding jobs."""
+    result = fleet_execution.revoke_grant(DB_PATH, grant_id, session_id)
+    _audit_log("revoke_remote_execution", "revoked", grant_id, session_id=session_id)
     return result
 
 
@@ -2154,9 +2271,11 @@ def main() -> None:
                 signature_b64=str(payload.get("signature_b64", "")),
                 telemetry=payload.get("telemetry"),
                 file_result=payload.get("file_result"),
+                execution_result=payload.get("execution_result"),
+                active_execution_job_id=payload.get("active_execution_job_id"),
             )
             return JSONResponse(result)
-        except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError) as exc:
+        except (fleet_security.FleetSecurityError, fleet_file_ops.RemoteFileOperationError, fleet_execution.RemoteExecutionError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return JSONResponse({"error": f"Invalid heartbeat: {exc}"}, status_code=400)

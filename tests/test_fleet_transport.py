@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import secrets
+import sys
 import socket
 import time
 import ssl
@@ -16,9 +17,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from remote_builder_mcp import fleet_file_ops, fleet_security, fleet_transport
+from remote_builder_mcp import fleet_execution, fleet_file_ops, fleet_security, fleet_transport
 from node_agent.enroll import _dpapi
 from node_agent.file_dispatch import execute_signed_file_task
+from node_agent.execution_dispatch import execute_signed_execution_task
+from unittest.mock import patch
 from node_agent.installer import _protect_machine
 
 
@@ -179,6 +182,16 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
             self.db, node_id=node_id, grant_id=grant["grant_id"], session_id="tls-session",
             operation="read", args={"relative_path": "hello.txt"}, write_locked=False,
         )
+        execution_grant = fleet_execution.create_grant(
+            self.db, node_id=node_id, remote_root=str(workspace), local_root=str(self.root),
+            local_approval_id="apr_tls", session_id="tls-session",
+            allowed_executables=[sys.executable], allow_write=False, ttl_seconds=3600,
+        )
+        execution_job = fleet_execution.enqueue_job(
+            self.db, node_id=node_id, grant_id=execution_grant["grant_id"],
+            session_id="tls-session", executable=sys.executable,
+            argv=["--version"], timeout_seconds=30, write_locked=False,
+        )
 
         server_context = fleet_transport._server_context(self.db, self.identity_dir)
         client_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=provision["node_ca_certificate_pem"])
@@ -219,7 +232,7 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
                     client.settimeout(20)
                     reader = client.makefile("rb")
 
-                    def heartbeat(file_result=None):
+                    def heartbeat(file_result=None, execution_result=None, active_execution_job_id=None):
                         ts = int(time.time())
                         n = secrets.token_hex(24)
                         message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
@@ -228,6 +241,12 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
                         if file_result is not None:
                             message["file_result"] = file_result
                             wire["file_result"] = file_result
+                        if execution_result is not None:
+                            message["execution_result"] = execution_result
+                            wire["execution_result"] = execution_result
+                        if active_execution_job_id:
+                            message["active_execution_job_id"] = active_execution_job_id
+                            wire["active_execution_job_id"] = active_execution_job_id
                         wire["signature_b64"] = base64.b64encode(
                             worker_key.sign(fleet_security._canonical(message))
                         ).decode("ascii")
@@ -249,12 +268,30 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
                     )
                     second = heartbeat(worker_result)
                     self.assertIsNone(second["file_task"])
+                    execution_task = second["execution_task"]
+                    self.assertEqual(execution_task["envelope"]["job_id"], execution_job["job_id"])
+                    with patch("node_agent.execution_dispatch.run_isolated", return_value={
+                        "status": "completed", "exit_code": 0, "stdout": "tls-execution-ok",
+                        "stderr": "", "duration_seconds": 0.1,
+                    }):
+                        execution_result = execute_signed_execution_task(
+                            execution_task, node_id=node_id, coordinator_certificate=coordinator_cert,
+                            worker_key=worker_key, state_dir=self.root / "worker-state",
+                        )
+                    third = heartbeat(
+                        execution_result=execution_result,
+                        active_execution_job_id=execution_job["job_id"],
+                    )
+                    self.assertIsNone(third["execution_task"])
             thread.join(timeout=5)
 
         self.assertNotIn("error", observed, observed.get("error"))
         stored = fleet_file_ops.get_job(self.db, job["job_id"], "tls-session")
         self.assertEqual(stored["status"], "completed")
         self.assertEqual(stored["result"]["result"]["content"], "transport file result")
+        execution_stored = fleet_execution.get_job(self.db, execution_job["job_id"], "tls-session")
+        self.assertEqual(execution_stored["status"], "completed")
+        self.assertEqual(execution_stored["result"]["stdout"], "tls-execution-ok")
 
 
 if __name__ == "__main__":

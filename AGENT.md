@@ -48,3 +48,20 @@ Improve open_app after the whatsapp friendly-name launch failed. Support Windows
 - Confirmed this workstation registers WhatsApp in Get-StartApps as WhatsApp with AUMID 5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App.
 - Python syntax validation and all 3 focused launcher tests passed. The new Windows resolver also launched WhatsApp through AppX with the expected AUMID and return code 0. Talisman pre-commit scan and staged whitespace checks passed.
 - Talisman is installed at C:\Users\HP\.talisman\bin\talisman_windows_amd64.exe (v1.37.0) and the repository pre-commit hook invokes it.
+
+## 2026-12-31 -- Zero-friction multi-node fleet UX and mutual identity architecture
+
+### Request
+Reorganize `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` around the actual user experience: keep the main PC's existing `start.bat`; add a secondary PC by double-clicking one `RobistNodeSetup.exe`; approve it once in the main Nodes dashboard; then have the agent run and recover automatically. Make anti-impersonation and the separate coordinator identity / Node CA trust model mandatory.
+
+### Changes
+- Rewrote the architecture document with the install-pair-done journey as its primary design requirement.
+- Defined the main-PC startup contract, personalized short-lived enrollment invitation, signed secondary installer, automatic LAN discovery and authenticated relay fallback, one-time approval, Windows background service, daily operation, updates, revocation and uninstall.
+- Clarified that secondary PCs run lightweight agents, not MCP servers; the main MCP endpoint remains the only client connection.
+- Added a unified Nodes dashboard experience and user-visible recovery states.
+- Made mutual identity authentication mandatory: installer-pinned Robist trust root, coordinator identity certificate/key, separate main Node CA key/certificate, locally generated worker keys, X.509 client certificates, TLS 1.3 mTLS, registry-backed authorization, relay-service separation, key protection, rotation, revocation and security acceptance tests.
+- Reorganized the backend architecture, data model, implementation phases, acceptance criteria and operator demo around the user journey.
+
+### Scope and verification
+- Documentation only. No runtime agent, installer, certificate authority, network service, dashboard feature, MCP tool or database migration was implemented.
+- Verified the architecture document was written successfully (42,487 bytes). Further repository checks are recorded with this change.

@@ -77,6 +77,8 @@ def _serve_client(raw: socket.socket, context: ssl.SSLContext, db_path: Path, id
                         cert_pem, str(payload["signature_b64"]), connection_path="lan",
                         telemetry=payload.get("telemetry"),
                         file_result=payload.get("file_result"),
+                        execution_result=payload.get("execution_result"),
+                        active_execution_job_id=payload.get("active_execution_job_id"),
                     )
                     writer.write(json.dumps(result, separators=(",", ":")).encode("utf-8") + b"\n")
                     writer.flush()
