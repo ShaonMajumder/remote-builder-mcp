@@ -198,4 +198,5 @@ Continue implementing `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`; implement the nex
 - Production Authenticode signing and independent security/resilience review.
 
 ### Commit
-- Pending final review and commit. Do not push unless explicitly requested.
+- Committed as `3e8e8f5` (`feat(fleet): add coordinator-authorized remote uninstall`).
+- Not pushed; do not push unless explicitly requested.

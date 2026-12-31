@@ -3,6 +3,8 @@
 **Repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Status:** Implemented in code; physical installed-worker acceptance pending.
 
+**Commit:** `3e8e8f5` (`feat(fleet): add coordinator-authorized remote uninstall`).
+
 ## Scope delivered
 
 - Added MCP tool `uninstall_fleet_node(node_id, confirmation)`; destructive action requires exact `UNINSTALL`.
