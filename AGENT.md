@@ -166,4 +166,5 @@ Check whether `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` is fully implemented. Resu
 ### Commit
 - Committed as `35f32b3` (`feat(fleet): add signed worker drain and update lifecycle`).
 - Follow-up architecture status/acceptance correction committed as `14aab21` (`docs(fleet): align Phase 5 status and acceptance gates`).
+- Remote-vs-local uninstall status clarification committed as `9ee9768` (`docs(fleet): clarify local and remote uninstall status`).
 - Not pushed; do not push unless explicitly requested.
