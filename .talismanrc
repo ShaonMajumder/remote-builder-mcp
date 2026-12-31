@@ -58,7 +58,7 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: 342d185ee465762b48ff7b510d684264a0abc017128b2edb505165ef4f06b787
+    checksum: a9dd56c607e0fe64e51d691198b27575036337e7f8d396ca57b481fc49bbd02f
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
@@ -78,7 +78,7 @@ fileignoreconfig:
   - filename: src/remote_builder_mcp/fleet_execution.py
     checksum: 672b04719a014a1c7d134893a9e537b3db8673299364b7fac52668dadc5ec579
   - filename: docs/PHASE_4D_COMFYUI_IMPLEMENTATION_2026-12-31.md
-    checksum: 67ff93746cf0e53dcca78054d8d3e1bb078de6c06b07f82368672a7783afad37
+    checksum: 8a8898855420ba2e71c330b5153bdd45e202929ceac96c1e9b8b0af8a74f7369
   - filename: node_agent/comfyui_dispatch.py
     checksum: f014d9bc3558d6b2e979894e0cde87510a5f3110d8279db13ed787cb18eef3a5
   - filename: tests/test_fleet_comfyui.py

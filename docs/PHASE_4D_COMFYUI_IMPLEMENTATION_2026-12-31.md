@@ -66,5 +66,5 @@
 - Inject service restart, cancellation and network interruption during active generation.
 - Complete independent security review and physical fleet acceptance.
 
-**Commit:** recorded in the repository history after the implementation commit.
+**Commit:** `bf008aa` (`feat(fleet): add signed ComfyUI workflow dispatch`).
 **Push:** not performed; do not push unless explicitly requested.

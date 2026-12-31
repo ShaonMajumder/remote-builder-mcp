@@ -103,4 +103,5 @@ Continue Phase 4D after GPU-node selection and VRAM reservations: implement appr
 - Real ComfyUI GPU smoke test and physical LAN/relay worker acceptance remain pending.
 
 ### Commit
-- Pending final diff review and commit. Do not push unless explicitly requested.
+- Committed as `bf008aa` (`feat(fleet): add signed ComfyUI workflow dispatch`).
+- Not pushed; do not push unless explicitly requested.
