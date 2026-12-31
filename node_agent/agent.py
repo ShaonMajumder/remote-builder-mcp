@@ -1,4 +1,4 @@
-"""Persistent Robist secondary-node agent service (heartbeat-only; no job execution)."""
+"""Persistent Robist secondary-node agent service (signed telemetry only; no job execution)."""
 from __future__ import annotations
 
 import base64
@@ -18,6 +18,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.x509.oid import NameOID
+
+from node_agent.telemetry import collect_telemetry
 
 
 def state_dir() -> Path:
@@ -55,7 +57,11 @@ def _relay_heartbeat(url: str, node_id: str, key: Ed25519PrivateKey, cert_pem: s
                      coordinator_cert: x509.Certificate) -> None:
     now = int(time.time())
     nonce = os.urandom(24).hex()
-    message = {"protocol": "robist-fleet-heartbeat-v1", "node_id": node_id, "timestamp": now, "nonce": nonce}
+    telemetry = collect_telemetry()
+    message = {
+        "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+        "timestamp": now, "nonce": nonce, "telemetry": telemetry,
+    }
     signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
     payload = {**message, "certificate_pem": cert_pem, "signature_b64": signature}
     request = urllib.request.Request(
@@ -174,14 +180,18 @@ def _lan_session(stop_event: threading.Event, path: Path, state: dict, key: Ed25
         while not stop_event.is_set():
             now = int(time.time())
             nonce = os.urandom(24).hex()
+            telemetry = collect_telemetry()
             message = {
                 "protocol": "robist-fleet-heartbeat-v1",
                 "node_id": state["node_id"],
                 "timestamp": now,
                 "nonce": nonce,
+                "telemetry": telemetry,
             }
             signature = base64.b64encode(key.sign(_canonical(message))).decode("ascii")
-            writer.write(json.dumps({"timestamp": now, "nonce": nonce, "signature_b64": signature}).encode("utf-8") + b"\\n")
+            writer.write(json.dumps({
+                "timestamp": now, "nonce": nonce, "signature_b64": signature, "telemetry": telemetry,
+            }, separators=(",", ":")).encode("utf-8") + b"\n")
             writer.flush()
             line = reader.readline(16385)
             if not line or len(line) > 16384:
@@ -238,4 +248,4 @@ def run_agent(stop_event: threading.Event) -> None:
         except Exception as exc:
             logger.warning("Coordinator heartbeat failed: %s", exc)
             stop_event.wait(delay + random.uniform(0, min(delay * 0.25, 5.0)))
-            delay = min(delay * 2.0, 60.0)\n
+            delay = min(delay * 2.0, 60.0)

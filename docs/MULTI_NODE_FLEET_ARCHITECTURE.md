@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phase 1 and Phase 2 enrollment foundation implemented. Phase 2 packaging/service and Phase 3 authenticated control channel are the current implementation increment; production Authenticode signing depends on an external code-signing certificate.
+**Status:** Phases 1–3 are implemented in code; physical three-PC acceptance and production Authenticode signing remain external release blockers. Phase 4A signed hardware and health telemetry is implemented in code. Remote file and command execution remain disabled.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -14,7 +14,7 @@ The repository already contains the Phase 1 main-node foundation:
 - Nodes tab in the existing Tkinter tray dashboard.
 - Existing `start.bat`, MCP endpoint, workspace approval checks and write lock remain the operating foundation.
 
-The main PC remains the only execution-ready fleet member until a secondary agent establishes an authenticated session. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval and worker certificates. The current increment adds the packaged service and persistent authenticated control channel. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. No remote job execution is enabled.
+The main PC remains the only execution-capable fleet member: secondary agents currently provide authenticated connectivity and signed telemetry only. Phase 2 provides protected coordinator/Node CA identities, signed invitations, proof-of-possession, approval, worker certificates, packaged service and installer. Phase 3 provides persistent authenticated LAN mTLS and signed HTTPS relay heartbeats. Phase 4A adds worker-signed hardware/health telemetry over those existing channels. Relay connections traverse the existing HTTPS tunnel and use end-to-end signed application messages; do not claim TLS client-certificate authentication through Cloudflare edge termination. No remote job execution is enabled.
 
 ### What remains
 
@@ -24,13 +24,14 @@ The main PC remains the only execution-ready fleet member until a secondary agen
 | Phase 1 — Main-node foundation | Implemented |
 | Phase 2 — Coordinator identity, Node CA, installer and service | Implemented in code; production Authenticode signing and physical service acceptance pending |
 | Phase 3 — LAN discovery and authenticated relay | Implemented in code — mDNS, TLS 1.3 mTLS and signed HTTPS relay heartbeat; physical network acceptance pending |
-| Phase 4 — Remote execution and fleet-wide MCP operations | Pending |
+| Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
+| Phase 4B–4D — Remote files, execution and GPU orchestration | Pending |
 | Phase 5 — Updates, revocation and recovery | Pending |
 | Phase 6 — Security acceptance tests | Pending |
 
 **Implementation rule:** the main PC is the control plane. Every fleet-management action must be initiated, authorized, observed and audited from the main PC's existing dashboard or MCP endpoint. Secondary PCs run only a lightweight agent and never require their own MCP server, Cloudflare Tunnel, manual network configuration or separate management dashboard. The main PC must remain a fully usable local worker.
 
-**Next implementation increment:** run the initial three-PC acceptance test (main PC, GPU PC and work laptop), validate Windows firewall/mDNS behavior, install/restart/uninstall the service, test LAN-to-relay switching and revocation, and obtain the organization's Authenticode certificate before production distribution. Remote execution remains disabled until policy parity and the full security acceptance suite pass.
+**Next implementation increment:** physically install and validate both secondary agents, then proceed to Phase 4B remote file operations. Phase 4A reports worker-signed telemetry over the existing authenticated heartbeat channel; it does not enable remote commands, file access or GPU jobs.
 
 ---
 
@@ -555,7 +556,8 @@ Candidate tools (exact schemas to be finalized during implementation):
 |---|---|---|
 | `list_nodes` | List fleet nodes and status | Read-only |
 | `get_node_info` | Hardware, capabilities, identity and health | Read-only |
-| `node_health_check` | Bounded health probe | Read-only |
+| `node_health_check` | Bounded health probe using fresh worker-signed telemetry | Read-only |
+| `get_fleet_telemetry` | Read the latest validated CPU, RAM, disk, GPU and process snapshot for one node or the fleet | Read-only |
 | `request_node_pairing` | Create/view an invitation | Admin-gated |
 | `revoke_node` | Revoke node identity/session | Admin-gated |
 | `rename_node` | Change display nickname | Admin-gated |
@@ -661,13 +663,17 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Issue a 90-day worker client certificate from the separate Node CA only after explicit main-dashboard approval.
 - Add the Windows enrollment bootstrap at `node_agent/enroll.py`; it protects the worker private key with DPAPI, verifies the pinned coordinator identity and signed provisioning, and stores the issued certificate.
 
-**Still required to finish Phase 2**
-- Package `RobistNodeAgent.exe` and `RobistNodeSetup.exe` with PyInstaller; production-trusted Authenticode signing requires an externally provisioned code-signing certificate.
+**Implemented in code**
+- Package `RobistNodeAgent.exe` and `RobistNodeSetup.exe` with PyInstaller.
 - Install and supervise the Node Agent as a Windows service with automatic start, bounded SCM recovery and clean uninstall.
-- Add a robust invitation revoke/list UI and enrollment diagnostics.
+- Preserve the main-PC-only lifecycle management model; secondary PCs install/run only the agent.
+
+**Still required to finish Phase 2**
+- Production Authenticode signing requires an externally provisioned organization-issued code-signing certificate and private key.
+- Improve invitation listing/revocation and enrollment diagnostics.
 - Implement certificate renewal and secure re-pair/recovery procedures.
+- Complete physical installation/service acceptance on the GPU PC and work laptop.
 - Complete independent security review and acceptance tests before production rollout.
-- Ensure all lifecycle management is initiated from the main PC; the secondary PC only installs/runs its agent.
 
 ### Phase 3 -- Automatic connectivity and recovery (implemented in code; physical acceptance pending)
 - Advertise the main coordinator on LAN with mDNS/DNS-SD; discovery is a hint only.
@@ -677,10 +683,25 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Implement heartbeat, sleep/resume, reconnect, duplicate-session handling, revocation enforcement and service recovery.
 
 ### Phase 4 -- Unified fleet execution
-- Add hardware inventory and health reporting.
-- Add explicit node-targeted MCP inventory/health tools.
-- Add remote file/test/command operations only after local policy parity.
-- Enforce workspace grants, per-node permissions, write locks, job expiry, cancellation and audit.
+
+**Phase 4A — Remote hardware inventory and health telemetry (implemented in code; physical worker acceptance pending)**
+- Collect bounded CPU model/core count/utilization, RAM capacity/usage, up to eight disk volumes, NVIDIA GPU model/VRAM/utilization/temperature, process count and top ten process resource summaries. Do not collect command lines, file contents or environment secrets.
+- Include the telemetry snapshot in both LAN and HTTPS-relay heartbeat envelopes; the worker Ed25519 signature covers the telemetry payload as well as the heartbeat nonce and timestamp.
+- Validate schema, timestamp, numeric bounds, collection counts and an 8 KiB payload ceiling on the main coordinator before persistence.
+- Store the latest validated snapshot and timestamp in the authoritative fleet registry; expose `get_fleet_telemetry` and telemetry-backed `node_health_check` through the main MCP.
+- Display CPU, RAM, GPU and telemetry freshness in the main Nodes dashboard.
+- Keep this phase read-only: no shell execution, file access, process control or GPU workload submission.
+
+**Phase 4B — Remote file operations (pending)**
+- Add node-targeted remote tree, search, read, write and diff operations with workspace approval parity and worker-side path enforcement.
+
+**Phase 4C — Controlled remote execution (pending)**
+- Add signed job envelopes, explicit node targeting, execution grants, timeout, cancellation, bounded output and audit correlation. Never bypass the main coordinator's workspace approval or write-lock checks.
+
+**Phase 4D — GPU workload orchestration (pending)**
+- Add GPU capacity-aware routing, ComfyUI submission/progress/cancellation and bounded artifact retrieval.
+
+- Enforce workspace grants, per-node permissions, write locks, job expiry, cancellation and audit for every future operation.
 
 ### Phase 5 -- Updates, removal and operational polish
 - Add signed agent updates, staged rollout, health checks and rollback.

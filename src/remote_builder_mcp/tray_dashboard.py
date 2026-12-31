@@ -156,20 +156,19 @@ class GuardDashboardApp:
         notebook = ttk.Notebook(self.root)
         notebook.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        # Fleet overview: the main PC is the first and only active node until
-        # authenticated secondary-agent enrollment is implemented.
+        # The coordinator is the authoritative view of authenticated worker telemetry.
         tab_nodes = ttk.Frame(notebook, padding=8)
         notebook.add(tab_nodes, text="Nodes")
         ttk.Label(
             tab_nodes,
-            text="Main PC is the coordinator and local worker. Secondary nodes appear here after secure pairing is implemented.",
+            text="Main PC coordinates the fleet. Secondary hardware metrics are worker-signed snapshots received over authenticated LAN or relay heartbeats.",
             wraplength=900,
         ).pack(fill="x", pady=(0, 8))
-        node_cols = ("nickname", "hostname", "role", "status", "connection", "platform", "last_seen")
+        node_cols = ("nickname", "hostname", "role", "status", "connection", "cpu", "memory", "gpu", "last_seen")
         self.nodes_tree = ttk.Treeview(tab_nodes, columns=node_cols, show="headings", height=12)
         for col, width in [
-            ("nickname", 140), ("hostname", 170), ("role", 90), ("status", 90),
-            ("connection", 100), ("platform", 190), ("last_seen", 150),
+            ("nickname", 125), ("hostname", 145), ("role", 75), ("status", 85),
+            ("connection", 85), ("cpu", 105), ("memory", 105), ("gpu", 150), ("last_seen", 145),
         ]:
             self.nodes_tree.heading(col, text=col.replace("_", " ").title())
             self.nodes_tree.column(col, width=width, anchor="w")
@@ -283,6 +282,25 @@ class GuardDashboardApp:
             return
         self.nodes_tree.delete(*self.nodes_tree.get_children())
         for node in nodes:
+            telemetry = node.get("telemetry") or {}
+            hardware = node.get("hardware") or {}
+            cpu = telemetry.get("cpu") or {}
+            memory = telemetry.get("memory") or {}
+            gpus = telemetry.get("gpu") or hardware.get("gpu") or []
+            cpu_label = (
+                f"{cpu.get('utilization_percent')}%"
+                if cpu.get("utilization_percent") is not None
+                else f"{hardware.get('cpu_count', '?')} cores"
+            )
+            memory_label = (
+                f"{memory.get('utilization_percent')}%"
+                if memory.get("utilization_percent") is not None
+                else (
+                    f"{round(hardware.get('memory_total_bytes', 0) / (1024 ** 3), 1)} GiB"
+                    if hardware.get("memory_total_bytes") else "-"
+                )
+            )
+            gpu_label = ", ".join(str(item.get("name", "GPU"))[:24] for item in gpus) or "Not detected"
             self.nodes_tree.insert(
                 "",
                 "end",
@@ -293,8 +311,10 @@ class GuardDashboardApp:
                     node["node_type"],
                     node["status"].upper(),
                     node["connection_path"] or "-",
-                    node["platform"],
-                    _fmt_ts(node["last_seen_at"]),
+                    cpu_label,
+                    memory_label,
+                    gpu_label,
+                    _fmt_ts(node.get("telemetry_at") or node["last_seen_at"]),
                 ),
             )
 
@@ -313,11 +333,25 @@ class GuardDashboardApp:
         if not node:
             return
         hardware = node.get("hardware") or {}
-        gpu_names = ", ".join(gpu.get("name", "GPU") for gpu in hardware.get("gpu", [])) or "Not detected"
+        telemetry = node.get("telemetry") or {}
+        cpu = telemetry.get("cpu") or {}
+        memory = telemetry.get("memory") or {}
+        gpus = telemetry.get("gpu") or hardware.get("gpu", [])
+        gpu_text = ", ".join(
+            f"{item.get('name', 'GPU')} ({item.get('memory_used_mib', '?')}/{item.get('memory_total_mib', '?')} MiB, "
+            f"{item.get('utilization_gpu_percent', '?')}% load)" for item in gpus
+        ) or "Not detected"
+        telemetry_age = (
+            f"{max(0, int(time.time()) - int(node['telemetry_at']))}s ago"
+            if node.get("telemetry_at") else "not received"
+        )
         self.node_detail_var.set(
             f"Node ID: {node['node_id']} | Trusted: {node['trusted']} | "
-            f"CPU threads: {hardware.get('cpu_count', 'unknown')} | "
-            f"Memory: {hardware.get('memory_total_bytes') or 'unknown'} bytes | GPU: {gpu_names} | "
+            f"Telemetry: {telemetry_age} | CPU: {cpu.get('model') or hardware.get('cpu_count', 'unknown')} "
+            f"({cpu.get('logical_cores', '?')} cores, {cpu.get('utilization_percent', '?')}%) | "
+            f"RAM: {memory.get('used_bytes', '?')} / {memory.get('total_bytes', '?')} bytes "
+            f"({memory.get('utilization_percent', '?')}%) | GPU: {gpu_text} | "
+            f"Disks: {len(telemetry.get('disks') or [])} | Processes: {telemetry.get('process_count', '?')} | "
             f"Capabilities: {', '.join(node.get('capabilities') or [])}"
         )
 
@@ -327,9 +361,17 @@ class GuardDashboardApp:
             messagebox.showinfo("Nodes", "Select a node first.")
             return
         if node["node_type"] != "main":
-            messagebox.showwarning(
-                "Remote health check unavailable",
-                "Remote health checks require the authenticated secondary-node agent, which is not implemented yet.",
+            snapshot = fleet.get_fleet_telemetry(DB_PATH, node["node_id"])["nodes"][0]
+            telemetry = snapshot["telemetry"]
+            cpu = telemetry.get("cpu") or {}
+            memory = telemetry.get("memory") or {}
+            gpu = telemetry.get("gpu") or []
+            self.node_detail_var.set(
+                f"Health: {'HEALTHY' if snapshot['fresh'] and node['status'] == 'online' else 'STALE / OFFLINE'} | "
+                f"Node: {node['nickname']} ({node['hostname']}) | Path: {node['connection_path'] or '-'} | "
+                f"CPU: {cpu.get('utilization_percent', '?')}% | RAM: {memory.get('utilization_percent', '?')}% | "
+                f"GPU: {len(gpu)} device(s) | Telemetry age: {snapshot['telemetry_age_seconds']}s. "
+                "This check reads the last worker-signed snapshot; it does not execute a remote command."
             )
             return
         result = fleet.local_health_check(DB_PATH, WS_ROOT)

@@ -148,6 +148,69 @@ class FleetSecurityTests(unittest.TestCase):
                 self.db, self.identity_dir, node_id, now, nonce, cert, signature
             )
 
+    def test_worker_signed_telemetry_is_validated_and_persisted(self):
+        invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
+        key, node_id, public_pem, proof = self._worker(invitation)
+        fleet_security.submit_enrollment(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"],
+            node_id, public_pem, proof, "GPU-PC", "Windows 11",
+        )
+        fleet_security.approve_node(self.db, self.identity_dir, node_id, "gpu-node")
+        cert = fleet_security.get_enrollment_provisioning(
+            self.db, self.identity_dir, invitation["invitation_id"], invitation["token"], node_id
+        )["envelope"]["certificate_pem"]
+        now = int(__import__("time").time())
+        nonce = __import__("secrets").token_hex(24)
+        telemetry = {
+            "schema_version": 1,
+            "collected_at": now,
+            "cpu": {"model": "Test CPU", "logical_cores": 16, "utilization_percent": 23.5},
+            "memory": {"total_bytes": 32_000_000_000, "available_bytes": 12_000_000_000,
+                       "used_bytes": 20_000_000_000, "utilization_percent": 62.5},
+            "disks": [{"mount": "C:\\", "total_bytes": 1_000_000, "used_bytes": 400_000,
+                       "free_bytes": 600_000, "utilization_percent": 40.0}],
+            "gpu": [{"index": 0, "name": "NVIDIA Test GPU", "memory_total_mib": 12288,
+                     "memory_used_mib": 2048, "utilization_gpu_percent": 35,
+                     "utilization_memory_percent": 20, "temperature_c": 55}],
+            "process_count": 123,
+            "top_processes": [{"pid": 100, "name": "python.exe", "cpu_percent": 4.5, "memory_percent": 2.1}],
+        }
+        message = {
+            "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+            "timestamp": now, "nonce": nonce, "telemetry": telemetry,
+        }
+        signature = base64.b64encode(key.sign(fleet_security._canonical(message))).decode("ascii")
+        result = fleet_security.verify_worker_heartbeat(
+            self.db, self.identity_dir, node_id, now, nonce, cert, signature,
+            connection_path="relay", telemetry=telemetry,
+        )
+        self.assertEqual(result["signed_response"]["status"], "approved")
+        self.assertEqual(result["signed_response"]["connection_path"], "relay")
+        node = fleet_security.fleet.get_node(self.db, node_id)
+        self.assertEqual(node["telemetry"]["gpu"][0]["name"], "NVIDIA Test GPU")
+        self.assertEqual(node["telemetry"]["memory"]["utilization_percent"], 62.5)
+        self.assertEqual(node["telemetry_at"], now)
+        snapshot = fleet_security.fleet.get_fleet_telemetry(self.db, node_id)["nodes"][0]
+        self.assertTrue(snapshot["fresh"])
+
+        tampered = dict(telemetry)
+        tampered["cpu"] = {**telemetry["cpu"], "utilization_percent": 99}
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "proof-of-possession"):
+            fleet_security.verify_worker_heartbeat(
+                self.db, self.identity_dir, node_id, now, __import__("secrets").token_hex(24),
+                cert, signature, connection_path="lan", telemetry=tampered,
+            )
+
+    def test_malformed_worker_telemetry_is_rejected(self):
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "schema"):
+            fleet_security._validate_worker_telemetry({"schema_version": 99})
+        with self.assertRaisesRegex(fleet_security.FleetSecurityError, "8 KiB"):
+            fleet_security._validate_worker_telemetry({
+                "schema_version": 1, "collected_at": int(__import__("time").time()),
+                "cpu": {"model": "x" * 9000}, "memory": {}, "disks": [], "gpu": [],
+                "process_count": 0, "top_processes": [],
+            })
+
     def test_revoked_worker_cannot_send_heartbeat(self):
         invitation = fleet_security.create_invitation(self.db, self.identity_dir, coordinator_url="https://main.example")
         key, node_id, public_pem, proof = self._worker(invitation)

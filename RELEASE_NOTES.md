@@ -7,12 +7,14 @@
 - Added Authenticode signing/verification automation. The current build is explicitly unsigned because no organization-issued code-signing certificate/private key or SignTool is available on the build PC.
 - Added main-PC TLS 1.3 mTLS listener on TCP 8766, mDNS/DNS-SD coordinator discovery and secondary-agent LAN connection logic.
 - Added signed HTTPS relay heartbeats through the existing Cloudflare route, coordinator-signed acknowledgements, replay protection, revocation checks and stale-node offline transitions.
-- Remote execution remains disabled. Physical installation on the GPU PC and work laptop, production signing and three-PC network acceptance remain release gates.
+- Added Phase 4A signed hardware telemetry to LAN and HTTPS-relay heartbeats, including bounded CPU/RAM/disk/NVIDIA GPU/process snapshots, coordinator validation, replay-resistant signature binding and SQLite persistence.
+- Added the read-only `get_fleet_telemetry` MCP tool and telemetry-backed remote `node_health_check`; the Nodes dashboard now shows CPU/RAM utilization, GPU names and telemetry freshness.
+- Added `psutil` dependency and security/collector tests. Remote execution remains disabled. Existing worker executables must be rebuilt; physical installation on the GPU PC and work laptop, production signing and three-PC network acceptance remain release gates.
 
 ### Documentation
 - Added and updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` with the main-PC-controlled fleet architecture, implementation status, security boundaries and phased roadmap.
 - Implemented Phase 1 main-node registry and Phase 2 enrollment foundation: DPAPI-protected coordinator/Node CA identities, signed single-use invitations, worker proof-of-possession, pending approval, worker certificate issuance, main-dashboard enrollment controls, enrollment HTTP endpoints and an enrollment-only Windows bootstrap client.
-- Added focused fleet security tests, `node_agent/README.md`, and explicit cryptography dependency. Persistent mTLS transport, signed installer, Windows service, relay and remote execution remain pending.
+- Added focused fleet security tests, `node_agent/README.md`, and explicit cryptography/psutil dependencies. The installer and service, LAN mTLS and signed HTTPS relay heartbeat transport are implemented in code; the current executables remain unsigned development builds. Remote file/command execution, updates and full security acceptance remain pending.
 
 ### Improvements & Fixes
 - Expanded Windows open_app resolution beyond PATH: supports direct paths, executable aliases, registered URI protocols, Start Apps / Microsoft Store AppX AUMIDs, and Start Menu shortcuts. Returns structured launch metadata and records the selected method in the audit trail.

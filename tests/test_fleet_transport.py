@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
+import json
+import secrets
 import socket
+import time
 import ssl
 import tempfile
 import threading
@@ -75,33 +78,46 @@ class FleetMutualTLSIntegrationTests(unittest.TestCase):
             listener.listen(1)
             port = listener.getsockname()[1]
             observed = {}
-            ready = threading.Event()
 
             def accept_one():
                 try:
                     raw, _ = listener.accept()
-                    with server_context.wrap_socket(raw, server_side=True) as peer:
-                        observed["version"] = peer.version()
-                        observed["certificate"] = peer.getpeercert(binary_form=True)
+                    fleet_transport._serve_client(raw, server_context, self.db, self.identity_dir)
                 except Exception as exc:
                     observed["error"] = repr(exc)
                 finally:
                     listener.close()
-                    ready.set()
 
             thread = threading.Thread(target=accept_one, daemon=True)
             thread.start()
+            telemetry = {
+                "schema_version": 1, "collected_at": int(time.time()),
+                "cpu": {"model": "LAN Test CPU", "logical_cores": 8, "utilization_percent": 18.0},
+                "memory": {"total_bytes": 16_000_000_000, "available_bytes": 8_000_000_000,
+                           "used_bytes": 8_000_000_000, "utilization_percent": 50.0},
+                "disks": [], "gpu": [], "process_count": 50, "top_processes": [],
+            }
+            nonce = secrets.token_hex(24)
+            message = {
+                "protocol": "robist-fleet-heartbeat-v1", "node_id": node_id,
+                "timestamp": telemetry["collected_at"], "nonce": nonce, "telemetry": telemetry,
+            }
+            signature = base64.b64encode(worker_key.sign(fleet_security._canonical(message))).decode("ascii")
             with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
                 with client_context.wrap_socket(raw, server_hostname="localhost") as client:
                     self.assertEqual(client.version(), "TLSv1.3")
-                    self.assertTrue(ready.wait(5), "server TLS handshake did not complete")
+                    client.sendall(json.dumps({
+                        "timestamp": message["timestamp"], "nonce": nonce,
+                        "signature_b64": signature, "telemetry": telemetry,
+                    }, separators=(",", ":")).encode("utf-8") + b"\n")
+                    response = json.loads(client.makefile("rb").readline(16385).decode("utf-8"))
+                    self.assertEqual(response["signed_response"]["connection_path"], "lan")
             thread.join(timeout=5)
 
         self.assertNotIn("error", observed, observed.get("error"))
-        self.assertEqual(observed.get("version"), "TLSv1.3")
-        peer_cert = x509.load_der_x509_certificate(observed["certificate"])
-        san = peer_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        self.assertIn(f"urn:robist:node:{node_id}", san.get_values_for_type(x509.UniformResourceIdentifier))
+        stored = fleet_security.fleet.get_node(self.db, node_id)
+        self.assertEqual(stored["telemetry"]["cpu"]["model"], "LAN Test CPU")
+        self.assertEqual(stored["telemetry"]["memory"]["utilization_percent"], 50.0)
 
 
 if __name__ == "__main__":

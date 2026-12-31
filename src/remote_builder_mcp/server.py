@@ -1437,16 +1437,39 @@ def get_node_info(node_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def get_fleet_telemetry(node_id: str = "") -> dict[str, Any]:
+    """Read signed, coordinator-validated hardware and health telemetry for one node or the fleet."""
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    return fleet.get_fleet_telemetry(DB_PATH, node_id.strip() or None)
+
+
+@mcp.tool()
 def node_health_check(node_id: str) -> dict[str, Any]:
-    """Run a bounded health check on the main PC; remote checks require a paired agent."""
+    """Check local health or report remote worker health from fresh signed telemetry."""
     fleet.ensure_local_node(DB_PATH, BASE_DIR)
     node = fleet.get_node(DB_PATH, node_id)
     if node["node_type"] != "main":
+        snapshot = fleet.get_fleet_telemetry(DB_PATH, node_id)["nodes"][0]
+        telemetry = snapshot["telemetry"]
+        fresh = snapshot["fresh"]
         return {
-            "ok": False,
+            "ok": bool(node["status"] == "online" and fresh),
             "node_id": node_id,
+            "nickname": node["nickname"],
+            "hostname": node["hostname"],
             "status": node["status"],
-            "error": "Remote worker health checks are unavailable until authenticated agent transport is implemented.",
+            "connection_path": node["connection_path"],
+            "telemetry_fresh": fresh,
+            "telemetry_age_seconds": snapshot["telemetry_age_seconds"],
+            "checks": {
+                "authenticated_connection": node["status"] == "online",
+                "telemetry_fresh": fresh,
+                "cpu_reported": bool(telemetry.get("cpu")),
+                "memory_reported": bool(telemetry.get("memory")),
+                "gpu_detected": bool(telemetry.get("gpu")),
+            },
+            "telemetry": telemetry,
+            "note": "Remote health is based on the latest worker-signed telemetry snapshot; no remote commands are executed.",
         }
     return fleet.local_health_check(DB_PATH, WORKSPACE_ROOT)
 
@@ -2007,6 +2030,7 @@ def main() -> None:
                 nonce=str(payload.get("nonce", "")),
                 certificate_pem=str(payload.get("certificate_pem", "")),
                 signature_b64=str(payload.get("signature_b64", "")),
+                telemetry=payload.get("telemetry"),
             )
             return JSONResponse(result)
         except fleet_security.FleetSecurityError as exc:

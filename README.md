@@ -259,7 +259,8 @@ E:\localAI\agents\mcp_tools\remote-builder-mcp\
 
 | `get_node_info` | Read-only | Inspect node identity, hardware inventory, capabilities, and policy metadata |
 
-| `node_health_check` | Read-only | Run a bounded health check on the main PC; remote transport is explicitly reported unavailable |
+| `get_fleet_telemetry` | Read-only | Read the latest coordinator-validated CPU, RAM, disk, GPU and process telemetry for one node or the fleet |
+| `node_health_check` | Read-only | Check main-node health locally or report remote-worker health from fresh signed telemetry; does not execute commands |
 
 | `approve_workspace` | Session / TTL / write flag | Grant or reuse a persisted workspace approval |
 

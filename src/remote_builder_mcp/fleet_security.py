@@ -11,6 +11,7 @@ import ctypes
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import secrets
 import socket
@@ -608,6 +609,111 @@ def revoke_invitation(db_path: Path, invitation_id: str) -> dict[str, Any]:
         )
     return {"invitation_id": invitation_id, "status": "revoked"}
 
+def _validate_worker_telemetry(value: Any) -> dict[str, Any] | None:
+    """Validate and bound the worker snapshot before it is persisted or signed."""
+    if value is None:
+        return None  # compatibility with pre-telemetry heartbeat clients
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise FleetSecurityError("Worker telemetry schema is unsupported.")
+    try:
+        encoded = json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise FleetSecurityError("Worker telemetry contains invalid values.") from exc
+    if len(encoded) > 8192:
+        raise FleetSecurityError("Worker telemetry exceeds the 8 KiB limit.")
+    collected_at = value.get("collected_at")
+    now = int(time.time())
+    if isinstance(collected_at, bool) or not isinstance(collected_at, int) or abs(now - collected_at) > 120:
+        raise FleetSecurityError("Worker telemetry timestamp is stale or invalid.")
+
+    def number(item: Any, label: str, maximum: float = 100_000_000_000_000) -> float | None:
+        if item is None:
+            return None
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise FleetSecurityError(f"Worker telemetry {label} must be numeric.")
+        if not math.isfinite(float(item)) or float(item) < 0 or float(item) > maximum:
+            raise FleetSecurityError(f"Worker telemetry {label} is outside permitted bounds.")
+        return item
+
+    cpu = value.get("cpu")
+    memory = value.get("memory")
+    disks = value.get("disks")
+    gpu = value.get("gpu")
+    processes = value.get("top_processes")
+    if not isinstance(cpu, dict) or not isinstance(memory, dict):
+        raise FleetSecurityError("Worker telemetry CPU or memory section is malformed.")
+    if not all(isinstance(items, list) and len(items) <= limit for items, limit in ((disks, 8), (gpu, 8), (processes, 10))):
+        raise FleetSecurityError("Worker telemetry collection count exceeds permitted bounds.")
+    if not isinstance(cpu.get("model", ""), str) or len(cpu.get("model", "")) > 128:
+        raise FleetSecurityError("Worker CPU model is malformed.")
+    if isinstance(cpu.get("logical_cores", 0), bool) or not isinstance(cpu.get("logical_cores", 0), int) or not 0 <= cpu.get("logical_cores", 0) <= 512:
+        raise FleetSecurityError("Worker CPU core count is invalid.")
+    number(cpu.get("utilization_percent"), "CPU utilization", 100)
+    for key in ("total_bytes", "available_bytes", "used_bytes"):
+        number(memory.get(key), f"memory {key}")
+    number(memory.get("utilization_percent"), "memory utilization", 100)
+    clean_disks = []
+    for item in disks:
+        if not isinstance(item, dict) or not isinstance(item.get("mount"), str) or len(item["mount"]) > 96:
+            raise FleetSecurityError("Worker disk telemetry is malformed.")
+        clean_disks.append({
+            "mount": item["mount"],
+            "total_bytes": number(item.get("total_bytes"), "disk total"),
+            "used_bytes": number(item.get("used_bytes"), "disk used"),
+            "free_bytes": number(item.get("free_bytes"), "disk free"),
+            "utilization_percent": number(item.get("utilization_percent"), "disk utilization", 100),
+        })
+    clean_gpu = []
+    for item in gpu:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or len(item["name"]) > 128:
+            raise FleetSecurityError("Worker GPU telemetry is malformed.")
+        if isinstance(item.get("index", 0), bool) or not isinstance(item.get("index", 0), int):
+            raise FleetSecurityError("Worker GPU index is invalid.")
+        clean_gpu.append({
+            "index": int(number(item.get("index", 0), "GPU index", 64) or 0),
+            "name": item["name"],
+            "memory_total_mib": number(item.get("memory_total_mib"), "GPU total memory"),
+            "memory_used_mib": number(item.get("memory_used_mib"), "GPU used memory"),
+            "utilization_gpu_percent": number(item.get("utilization_gpu_percent"), "GPU utilization", 100),
+            "utilization_memory_percent": number(item.get("utilization_memory_percent"), "GPU memory utilization", 100),
+            "temperature_c": number(item.get("temperature_c"), "GPU temperature", 150),
+        })
+    clean_processes = []
+    for item in processes:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or len(item["name"]) > 96:
+            raise FleetSecurityError("Worker process telemetry is malformed.")
+        if isinstance(item.get("pid", 0), bool) or not isinstance(item.get("pid", 0), int):
+            raise FleetSecurityError("Worker process PID is invalid.")
+        clean_processes.append({
+            "pid": int(number(item.get("pid", 0), "process PID", 2_147_483_647) or 0),
+            "name": item["name"],
+            "cpu_percent": number(item.get("cpu_percent"), "process CPU", 1000),
+            "memory_percent": number(item.get("memory_percent"), "process memory", 100),
+        })
+    process_count = value.get("process_count")
+    if process_count is not None and (isinstance(process_count, bool) or not isinstance(process_count, int) or not 0 <= process_count <= 1_000_000):
+        raise FleetSecurityError("Worker process count is invalid.")
+    return {
+        "schema_version": 1,
+        "collected_at": collected_at,
+        "cpu": {
+            "model": cpu.get("model", "")[:128],
+            "logical_cores": cpu.get("logical_cores", 0),
+            "utilization_percent": number(cpu.get("utilization_percent"), "CPU utilization", 100),
+        },
+        "memory": {
+            "total_bytes": number(memory.get("total_bytes"), "memory total"),
+            "available_bytes": number(memory.get("available_bytes"), "memory available"),
+            "used_bytes": number(memory.get("used_bytes"), "memory used"),
+            "utilization_percent": number(memory.get("utilization_percent"), "memory utilization", 100),
+        },
+        "disks": clean_disks,
+        "gpu": clean_gpu,
+        "process_count": process_count,
+        "top_processes": clean_processes,
+    }
+
+
 def verify_worker_heartbeat(
     db_path: Path,
     identity_dir: Path,
@@ -617,14 +723,16 @@ def verify_worker_heartbeat(
     certificate_pem: str,
     signature_b64: str,
     connection_path: str = "relay",
+    telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Authenticate an HTTPS-relayed heartbeat using the approved worker certificate and key."""
+    """Authenticate a LAN or HTTPS-relayed heartbeat and its optional signed telemetry."""
     now = int(time.time())
     if abs(now - int(timestamp)) > 60:
         raise FleetSecurityError("Heartbeat timestamp is outside the permitted window.")
     if len(nonce) != 48 or any(ch not in "0123456789abcdef" for ch in nonce.lower()):
         raise FleetSecurityError("Heartbeat nonce is malformed.")
     identity = ensure_identity(db_path, identity_dir)
+    clean_telemetry = _validate_worker_telemetry(telemetry)
     try:
         cert = x509.load_pem_x509_certificate(certificate_pem.encode("ascii"))
         ca_cert = x509.load_pem_x509_certificate(identity["node_ca_certificate_pem"].encode("ascii"))
@@ -648,6 +756,8 @@ def verify_worker_heartbeat(
             "timestamp": int(timestamp),
             "nonce": nonce,
         }
+        if clean_telemetry is not None:
+            message["telemetry"] = telemetry
         signature = base64.b64decode(signature_b64, validate=True)
     except FleetSecurityError:
         raise
@@ -692,10 +802,18 @@ def verify_worker_heartbeat(
         except sqlite3.IntegrityError as exc:
             raise FleetSecurityError("Replayed heartbeat nonce.") from exc
         changed = node["status"] != "online" or node["connection_path"] != connection_path
-        conn.execute(
-            "UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=? WHERE node_id=?",
-            (connection_path, now, node_id),
-        )
+        if clean_telemetry is not None:
+            conn.execute(
+                """UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=?,
+                   telemetry_json=?,telemetry_at=? WHERE node_id=?""",
+                (connection_path, now, json.dumps(clean_telemetry, separators=(",", ":")),
+                 clean_telemetry["collected_at"], node_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE fleet_nodes SET status='online',connection_path=?,last_seen_at=? WHERE node_id=?",
+                (connection_path, now, node_id),
+            )
         if changed:
             conn.execute(
                 "INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",

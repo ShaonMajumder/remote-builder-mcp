@@ -26,7 +26,9 @@ The service runs as LocalSystem and stores its protected identity under `%Progra
 - Direct LAN sessions use TLS 1.3 mutual authentication with the worker client certificate issued by the main Node CA.
 - If LAN is unavailable, the agent sends certificate-bound, signed heartbeat messages over the existing HTTPS coordinator URL. The coordinator signs every heartbeat acknowledgement. Cloudflare terminates edge TLS, so the relay is application-authenticated and is not described as end-to-end mTLS.
 - Heartbeat interval is 15 seconds; the main registry marks a worker offline after 45 seconds without an authenticated heartbeat.
-- Remote commands, file operations, tests and GPU jobs remain disabled in this increment.
+- Each heartbeat carries a bounded CPU, RAM, disk, NVIDIA GPU and process-resource snapshot. The worker Ed25519 signature covers the complete telemetry payload; the main coordinator validates and stores it before exposing it to MCP/dashboard clients.
+- Telemetry is capped at 8 KiB, with up to eight disks, eight GPUs and ten process summaries. Process command lines, environment variables and file contents are not collected.
+- Remote commands, file operations, tests, process control and GPU jobs remain disabled; telemetry is read-only.
 
 ## Build and signing
 

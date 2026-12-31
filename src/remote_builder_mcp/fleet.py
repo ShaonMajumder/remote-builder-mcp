@@ -1,8 +1,8 @@
 """Main-node fleet registry primitives.
 
-The main MCP is also a local worker. Secondary-node transport and enrollment
-are intentionally not simulated here; remote nodes enter this registry only
-when a later authenticated agent implementation is available.
+The main MCP is also a local worker. Authenticated secondary workers update
+their connectivity and bounded telemetry through the coordinator's transport
+and security layers; this module owns the authoritative registry views.
 """
 from __future__ import annotations
 
@@ -116,6 +116,11 @@ def ensure_schema(db_path: Path) -> None:
                 ON fleet_events(node_id, ts DESC);
             """
         )
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(fleet_nodes)")}
+        if "telemetry_json" not in columns:
+            conn.execute("ALTER TABLE fleet_nodes ADD COLUMN telemetry_json TEXT NOT NULL DEFAULT '{}'")
+        if "telemetry_at" not in columns:
+            conn.execute("ALTER TABLE fleet_nodes ADD COLUMN telemetry_at INTEGER")
 
 
 def ensure_local_node(db_path: Path, repo_root: Path) -> dict[str, Any]:
@@ -167,7 +172,7 @@ def ensure_local_node(db_path: Path, repo_root: Path) -> dict[str, Any]:
 
 def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
-    for field in ("capabilities_json", "hardware_json", "policy_json"):
+    for field in ("capabilities_json", "hardware_json", "policy_json", "telemetry_json"):
         try:
             result[field.removesuffix("_json")] = json.loads(result.pop(field))
         except (TypeError, ValueError):
@@ -206,6 +211,28 @@ def get_node(db_path: Path, node_id: str) -> dict[str, Any]:
     if not row:
         raise ValueError(f"Unknown node_id: {node_id}")
     return _row_dict(row)
+
+
+def get_fleet_telemetry(db_path: Path, node_id: str | None = None) -> dict[str, Any]:
+    """Return coordinator-stored telemetry, never querying workers directly."""
+    nodes = [get_node(db_path, node_id)] if node_id else list_nodes(db_path)
+    now = int(time.time())
+    results = []
+    for node in nodes:
+        observed_at = node.get("telemetry_at")
+        results.append({
+            "node_id": node["node_id"],
+            "nickname": node["nickname"],
+            "hostname": node["hostname"],
+            "status": node["status"],
+            "connection_path": node["connection_path"],
+            "telemetry_at": observed_at,
+            "telemetry_age_seconds": max(0, now - int(observed_at)) if observed_at else None,
+            "fresh": bool(observed_at and now - int(observed_at) <= 60),
+            "hardware_inventory": node.get("hardware") or {},
+            "telemetry": node.get("telemetry") or {},
+        })
+    return {"generated_at": now, "nodes": results}
 
 
 def local_health_check(db_path: Path, workspace_root: Path | None = None) -> dict[str, Any]:
