@@ -258,3 +258,27 @@ Resume implementing the next incomplete milestone in docs/MULTI_NODE_FLEET_ARCHI
 ### Commit
 - Committed as `c7cd7b0` (`feat(fleet): renew worker certificates safely`).
 - Not pushed; do not push unless explicitly requested.
+
+## 2026-12-31 — Phase 5 worker certificate lifecycle dashboard visibility
+
+### Request
+Resume the multi-node fleet implementation, keep the architecture document current, and maintain an agent record for each development increment.
+
+### Changes
+- Added `fleet_security.get_node_credential_status`, returning only non-secret certificate lifecycle metadata (missing/valid/expiring/expired/revoked, days remaining and pending renewal state).
+- Updated the Nodes dashboard selected-node details to show worker certificate expiry and staged-renewal status without exposing certificate PEM or private key material.
+- Added regression coverage for valid, expiring, pending-renewal and revoked states.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` and added `docs/PHASE_5_CERTIFICATE_LIFECYCLE_DASHBOARD_2026-12-31.md`.
+
+### Verification
+- Focused regression: **1 passed**.
+- Python compilation passed for `fleet_security.py`, `tray_dashboard.py` and `test_fleet_security.py`.
+- Full unittest discovery: **95 passed, 1 skipped** (symlink creation unavailable).
+- Python compilation passed for the changed coordinator, dashboard and test modules; `git diff --check` passed.
+
+### Remaining
+- Coordinated device-key rotation, Node CA rotation and damaged-DPAPI recovery remain unimplemented.
+- Physical three-PC acceptance, production Authenticode signing and independent security review remain release gates.
+
+### Commit
+- Pending full-suite verification and commit.

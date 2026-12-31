@@ -356,6 +356,44 @@ class FleetCertificateRenewalTests(unittest.TestCase):
         )
         return key, node_id, provisioning["envelope"]["certificate_pem"], state_dir
 
+    def test_dashboard_credential_status_reports_expiry_pending_and_revocation(self):
+        _, node_id, _, _ = self._approved_worker()
+        status = fleet_security.get_node_credential_status(self.db, node_id)
+        self.assertEqual(status["status"], "valid")
+        self.assertGreater(status["days_remaining"], 30)
+        self.assertFalse(status["renewal_pending"])
+
+        now = int(time.time())
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(
+                """UPDATE fleet_node_credentials
+                   SET expires_at=?,pending_issued_at=?,pending_expires_at=?
+                   WHERE node_id=?""",
+                (now + 20 * 86400, now, now + 90 * 86400, node_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        status = fleet_security.get_node_credential_status(self.db, node_id)
+        self.assertEqual(status["status"], "expiring")
+        self.assertTrue(status["renewal_pending"])
+        self.assertEqual(status["days_remaining"], 20)
+
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(
+                "UPDATE fleet_node_credentials SET revoked_at=? WHERE node_id=?",
+                (now, node_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(
+            fleet_security.get_node_credential_status(self.db, node_id)["status"],
+            "revoked",
+        )
+
     def _heartbeat(self, key, node_id, cert_pem, connection_path="relay", **extra):
         now = int(time.time())
         nonce = __import__("secrets").token_hex(24)

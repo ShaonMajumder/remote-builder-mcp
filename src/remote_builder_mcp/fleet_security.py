@@ -1232,6 +1232,38 @@ def verify_worker_heartbeat(
     }
 
 
+def get_node_credential_status(db_path: Path, node_id: str) -> dict[str, Any]:
+    """Return non-secret worker certificate lifecycle metadata for the main dashboard."""
+    ensure_security_schema(db_path)
+    with _db(db_path) as conn:
+        row = conn.execute(
+            """SELECT issued_at,expires_at,revoked_at,pending_issued_at,pending_expires_at
+               FROM fleet_node_credentials WHERE node_id=?""",
+            (str(node_id).strip(),),
+        ).fetchone()
+    now = int(time.time())
+    if not row:
+        return {"status": "missing", "expires_at": None, "days_remaining": None, "renewal_pending": False}
+    expires_at = int(row["expires_at"] or 0)
+    days_remaining = int((expires_at - now) // 86400) if expires_at else None
+    if row["revoked_at"] is not None:
+        status = "revoked"
+    elif not expires_at or expires_at <= now:
+        status = "expired"
+    elif days_remaining is not None and days_remaining <= 30:
+        status = "expiring"
+    else:
+        status = "valid"
+    pending_expires_at = int(row["pending_expires_at"] or 0)
+    return {
+        "status": status,
+        "expires_at": expires_at or None,
+        "days_remaining": days_remaining,
+        "renewal_pending": bool(row["pending_issued_at"] and pending_expires_at > now),
+        "pending_expires_at": pending_expires_at or None,
+    }
+
+
 def ensure_transport_certificate(db_path: Path, identity_dir: Path) -> dict[str, str]:
     """Create/load a coordinator TLS server certificate signed by the fleet Node CA."""
     identity = ensure_identity(db_path, identity_dir)

@@ -345,8 +345,18 @@ class GuardDashboardApp:
             f"{max(0, int(time.time()) - int(node['telemetry_at']))}s ago"
             if node.get("telemetry_at") else "not received"
         )
+        credential = (
+            fleet_security.get_node_credential_status(DB_PATH, node["node_id"])
+            if node.get("node_type") == "worker" else {"status": "coordinator identity"}
+        )
+        credential_label = credential["status"].upper()
+        if credential.get("days_remaining") is not None:
+            credential_label += f" ({credential['days_remaining']} days remaining)"
+        if credential.get("renewal_pending"):
+            credential_label += " | replacement staged"
         self.node_detail_var.set(
             f"Node ID: {node['node_id']} | Trusted: {node['trusted']} | "
+            f"Certificate: {credential_label} | "
             f"Telemetry: {telemetry_age} | CPU: {cpu.get('model') or hardware.get('cpu_count', 'unknown')} "
             f"({cpu.get('logical_cores', '?')} cores, {cpu.get('utilization_percent', '?')}%) | "
             f"RAM: {memory.get('used_bytes', '?')} / {memory.get('total_bytes', '?')} bytes "
