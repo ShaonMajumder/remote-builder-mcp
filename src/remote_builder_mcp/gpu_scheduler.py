@@ -7,6 +7,7 @@ missing or stale.
 from __future__ import annotations
 
 import time
+import secrets
 from typing import Any
 
 from . import fleet
@@ -160,3 +161,99 @@ def select_gpu_node(
             "No online trusted GPU matched the requirements with telemetry no older than 60 seconds."
         ),
     }
+
+
+def ensure_reservation_schema(db_path) -> None:
+    """Create coordinator-owned GPU reservations; workers never write this table."""
+    with fleet._db(db_path) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS fleet_gpu_reservations (
+            reservation_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, gpu_index INTEGER NOT NULL,
+            requested_vram_mib REAL NOT NULL, session_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, released_at INTEGER,
+            FOREIGN KEY(node_id) REFERENCES fleet_nodes(node_id) ON DELETE CASCADE
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_gpu_reservations_active ON fleet_gpu_reservations(node_id,gpu_index,released_at,expires_at)")
+
+
+def reserve_gpu_node(db_path, *, session_id: str, requested_vram_mib: float,
+                     min_free_vram_mib: float = 0, gpu_name: str = "", node_id: str = "",
+                     max_utilization_percent: float = 95, max_temperature_c: float = 85,
+                     ttl_seconds: int = 900, now: int | None = None) -> dict[str, Any]:
+    """Atomically reserve requested VRAM against fresh telemetry and active reservations."""
+    sid = str(session_id or "").strip()
+    if not sid or len(sid) > 256:
+        raise GpuSchedulingError("A bounded MCP session_id is required to own a GPU reservation.")
+    if (isinstance(requested_vram_mib, bool) or not isinstance(requested_vram_mib, (int, float))
+            or not 1 <= requested_vram_mib <= 2_000_000):
+        raise GpuSchedulingError("requested_vram_mib must be between 1 and 2,000,000.")
+    ttl = max(30, min(int(ttl_seconds), 3600))
+    current = int(now if now is not None else time.time())
+    ensure_reservation_schema(db_path)
+    with fleet._db(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE fleet_gpu_reservations SET released_at=? WHERE released_at IS NULL AND expires_at<=?", (current, current))
+        snapshot = select_gpu_node(
+            db_path, min_free_vram_mib=max(float(min_free_vram_mib), float(requested_vram_mib)),
+            gpu_name=gpu_name, node_id=node_id,
+            max_utilization_percent=max_utilization_percent,
+            max_temperature_c=max_temperature_c, now=current,
+        )
+        eligible = []
+        for candidate in snapshot["candidates"]:
+            row = conn.execute(
+                """SELECT COALESCE(SUM(requested_vram_mib),0) AS reserved
+                   FROM fleet_gpu_reservations
+                   WHERE node_id=? AND gpu_index=? AND released_at IS NULL AND expires_at>?""",
+                (candidate["node_id"], candidate["gpu_index"], current),
+            ).fetchone()
+            reserved = float(row["reserved"] or 0)
+            available = float(candidate["memory_free_mib"]) - reserved
+            if available >= float(requested_vram_mib):
+                eligible.append({**candidate, "reserved_vram_mib": reserved,
+                                 "available_after_reservations_mib": round(available - float(requested_vram_mib), 1)})
+        eligible.sort(key=lambda item: (-item["score"], -item["available_after_reservations_mib"], item["node_id"], item["gpu_index"]))
+        if not eligible:
+            raise GpuSchedulingError("No online trusted GPU has enough fresh unreserved VRAM for this request.")
+        selected = eligible[0]
+        reservation_id = "grv_" + secrets.token_urlsafe(18)
+        expires = current + ttl
+        conn.execute(
+            """INSERT INTO fleet_gpu_reservations
+               (reservation_id,node_id,gpu_index,requested_vram_mib,session_id,created_at,expires_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (reservation_id, selected["node_id"], selected["gpu_index"], float(requested_vram_mib), sid, current, expires),
+        )
+        conn.execute("INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                     (current, selected["node_id"], "gpu_capacity_reserved",
+                      f"reservation_id={reservation_id} gpu_index={selected['gpu_index']} vram_mib={float(requested_vram_mib):.1f}"))
+    return {"reservation_id": reservation_id, "node_id": selected["node_id"], "nickname": selected["nickname"],
+            "gpu_index": selected["gpu_index"], "gpu_name": selected["gpu_name"],
+            "requested_vram_mib": float(requested_vram_mib), "reserved_vram_mib_before": selected["reserved_vram_mib"],
+            "available_after_reservations_mib": selected["available_after_reservations_mib"],
+            "created_at": current, "expires_at": expires, "ttl_seconds": ttl, "session_id": sid}
+
+
+def release_gpu_reservation(db_path, reservation_id: str, session_id: str) -> dict[str, Any]:
+    ensure_reservation_schema(db_path)
+    now = int(time.time())
+    with fleet._db(db_path) as conn:
+        row = conn.execute("SELECT node_id,released_at FROM fleet_gpu_reservations WHERE reservation_id=? AND session_id=?",
+                           (str(reservation_id), str(session_id))).fetchone()
+        if not row:
+            raise GpuSchedulingError("GPU reservation was not found for this MCP session.")
+        if row["released_at"] is None:
+            conn.execute("UPDATE fleet_gpu_reservations SET released_at=? WHERE reservation_id=?", (now, str(reservation_id)))
+            conn.execute("INSERT INTO fleet_events(ts,node_id,event,detail) VALUES(?,?,?,?)",
+                         (now, row["node_id"], "gpu_capacity_released", f"reservation_id={reservation_id}"))
+    return {"reservation_id": reservation_id, "released": True}
+
+
+def list_gpu_reservations(db_path, session_id: str) -> list[dict[str, Any]]:
+    ensure_reservation_schema(db_path)
+    now = int(time.time())
+    with fleet._db(db_path) as conn:
+        rows = conn.execute(
+            """SELECT reservation_id,node_id,gpu_index,requested_vram_mib,created_at,expires_at,released_at
+               FROM fleet_gpu_reservations WHERE session_id=? ORDER BY created_at DESC""", (str(session_id),)
+        ).fetchall()
+    return [{**dict(row), "active": row["released_at"] is None and row["expires_at"] > now} for row in rows]

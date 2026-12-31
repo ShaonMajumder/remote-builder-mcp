@@ -1,6 +1,6 @@
 # Robist Remote Builder -- Multi-Node Fleet Architecture
 
-**Status:** Phases 1–3 and Phase 4A–4C are implemented in code. Phase 4D is in progress: capacity-aware GPU node selection is implemented, while ComfyUI submission/progress/cancellation and bounded artifact retrieval remain pending. Phase 4C currently supports explicit, session-scoped, exact-executable remote jobs in a verified no-capability, low-integrity AppContainer with read-only workspace access, process-tree limits, bounded output and cancellation. Writable execution is deliberately disabled until isolated workspace writeback is implemented. Physical worker acceptance, production signing and independent security review remain pending. Phase 5 lifecycle updates and Phase 6 full security acceptance are not complete.
+**Status:** Phases 1–3 and Phase 4A–4C are implemented in code. Phase 4D is in progress: fresh-telemetry GPU selection and coordinator-owned, session-scoped VRAM reservations with TTL/release are implemented; approved ComfyUI templates, signed submit/progress/cancel, and bounded artifact retrieval remain pending. Phase 4C currently supports explicit, session-scoped, exact-executable remote jobs in a verified no-capability, low-integrity AppContainer with read-only workspace access, process-tree limits, bounded output and cancellation. Writable execution is deliberately disabled until isolated workspace writeback is implemented. Physical worker acceptance, production signing and independent security review remain pending. Phase 5 lifecycle updates and Phase 6 full security acceptance are not complete.
 **Last reviewed:** 2026-12-31
 **Primary repository:** `E:\localAI\agents\mcp_tools\remote-builder-mcp`
 **Existing MCP endpoint:** `https://builder-mcp.robist.com/mcp`
@@ -27,7 +27,7 @@ The main PC remains the only MCP endpoint and authorization control plane. Secon
 | Phase 4A — Signed hardware and health telemetry | Implemented in code; physical worker validation pending |
 | Phase 4B — Remote file operations | Implemented in code — physical LAN/relay acceptance pending |
 | Phase 4C — Controlled remote execution | Implemented in code — exact-executable, read-only AppContainer jobs; writable writeback and physical acceptance pending |
-| Phase 4D — GPU workload orchestration | In progress — fresh-telemetry GPU capacity selection implemented; ComfyUI job lifecycle pending |
+| Phase 4D — GPU workload orchestration | In progress — fresh-telemetry selection and atomic VRAM reservations implemented; ComfyUI job lifecycle and artifact retrieval pending |
 | Phase 5 — Updates, revocation and recovery | Pending |
 | Phase 6 — Security acceptance tests | Pending |
 
@@ -718,10 +718,11 @@ The roadmap follows the user journey. Do not build backend infrastructure that d
 - Do not treat this as production acceptance yet: validate the actual installed service-origin token on a secondary PC, process-tree descendant termination, grant expiry/revocation during a live job, LAN/relay operation and independent Windows security review.
 
 **Phase 4D — GPU workload orchestration (in progress)**
-- Implemented `src/remote_builder_mcp/gpu_scheduler.py` and the `select_gpu_node` MCP tool. The coordinator ranks online, trusted nodes using signed worker telemetry no older than 60 seconds; the main node samples its own GPU telemetry on demand.
-- Selection supports minimum free VRAM, GPU-name matching, exact node targeting, maximum GPU utilization and maximum temperature. Invalid, stale, malformed or unavailable telemetry does not qualify a device. Selection is read-only and does not reserve capacity.
-- Automated tests cover ranking, stale/offline/untrusted rejection, resource filters, exact node targeting and invalid requirements.
-- Still required: reservation/queue semantics to avoid concurrent overcommit, approved ComfyUI workflow-template registration, signed submit/status/cancel task envelopes, bounded artifact retrieval, grant/policy enforcement for every operation, and physical GPU-worker acceptance.
+- Implemented `src/remote_builder_mcp/gpu_scheduler.py` and MCP tools `select_gpu_node`, `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations`. Selection uses online, trusted nodes and worker-signed telemetry no older than 60 seconds; the main node samples its own GPU telemetry on demand.
+- Selection supports minimum free VRAM, GPU-name matching, exact node targeting, maximum GPU utilization and maximum temperature. Invalid, stale, malformed or unavailable telemetry is rejected.
+- Added coordinator-owned SQLite VRAM reservations keyed by node/GPU index and MCP session. Reservation creation is serialized with `BEGIN IMMEDIATE`, subtracts active reservations from reported free VRAM, requires fresh capacity, expires automatically (30–3600 seconds), and can be released/listed only by its owning session. Reservation/release events are audited.
+- Automated tests cover ranking, stale/offline/untrusted rejection, resource filters, exact node targeting, invalid requirements, reservation overcommit prevention, expiry and owner-only release.
+- Still required: a queued workload lifecycle, approved ComfyUI workflow-template registration, signed submit/progress/cancel task envelopes, bounded artifact retrieval, grant/policy enforcement for every operation, and physical GPU-worker acceptance.
 
 - Enforce workspace grants, per-node permissions, write locks, job expiry, cancellation and audit for every future operation.
 
@@ -841,4 +842,4 @@ Never ask users to copy private keys, disable Windows Firewall, accept an unknow
 
 ---
 
-**Implementation boundary:** Phases 1–4C read-only execution are implemented in code and covered by automated tests. Phase 4D is partially implemented: GPU capacity selection is available, but ComfyUI workload lifecycle, reservations and artifact retrieval are not. Writable remote execution, Phase 5 updates/recovery and Phase 6 full security acceptance are not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Unrestricted shell execution remains prohibited.
+**Implementation boundary:** Phases 1–4C read-only execution are implemented in code and covered by automated tests. Phase 4D is partially implemented: GPU capacity selection and session-scoped VRAM reservations are available, but ComfyUI workload lifecycle and bounded artifact retrieval are not. Writable remote execution, Phase 5 updates/recovery and Phase 6 full security acceptance are not complete. Production Authenticode signing, physical three-PC LAN/relay acceptance, installed-service token validation and independent security review remain release gates. Unrestricted shell execution remains prohibited.

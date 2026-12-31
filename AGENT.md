@@ -65,3 +65,19 @@ Reorganize `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` around the actual user experi
 ### Scope and verification
 - Documentation only. No runtime agent, installer, certificate authority, network service, dashboard feature, MCP tool or database migration was implemented.
 - Verified the architecture document was written successfully (42,487 bytes). Further repository checks are recorded with this change.
+
+
+## 2026-12-31 — Multi-node fleet Phase 4D GPU reservations
+
+### Request
+Resume implementation from `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`, continue unfinished work, and update the architecture/status documentation.
+
+### Changes
+- Added atomic coordinator-owned VRAM reservations with session ownership, bounded TTL, automatic expiry, explicit release/listing and audit events.
+- Added MCP tools `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations`; retained fresh-telemetry `select_gpu_node`.
+- Updated the architecture and fleet status documents. ComfyUI workflow lifecycle and bounded artifact retrieval remain unfinished.
+
+### Verification
+- Focused scheduler tests: 8 passed.
+- Full suite: 56 passed, 1 skipped (symlink creation unavailable).
+- Python compilation and MCP registration checks passed (42 tools).

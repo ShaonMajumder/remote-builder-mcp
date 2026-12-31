@@ -59,3 +59,30 @@ Begin Phase 4D without weakening the Phase 4C execution boundary. The main coord
 ## Commit boundary
 
 This increment adds GPU capacity selection, its tests, the architecture/status updates and this handoff note. Preserve unrelated working-tree changes and do not claim Phase 4D complete.
+
+
+---
+
+## 2026-12-31 — Coordinator-owned GPU VRAM reservations
+
+### Request
+Resume the multi-node fleet implementation from `docs/MULTI_NODE_FLEET_ARCHITECTURE.md`. Continue Phase 4D while preserving the main-PC control-plane model and update the architecture/status documents.
+
+### Changes
+- Added coordinator-owned `fleet_gpu_reservations` SQLite storage keyed by worker node, GPU index and MCP session.
+- Added atomic reservation creation using SQLite `BEGIN IMMEDIATE`, fresh signed telemetry eligibility, and subtraction of active reservations before selecting capacity.
+- Added bounded reservation TTL (30–3600 seconds), automatic expiry, owner-only release and session-scoped listing.
+- Added fleet audit events for reservation and release.
+- Exposed `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations` MCP tools. Existing `select_gpu_node` remains a read-only capacity recommendation.
+- Updated `docs/MULTI_NODE_FLEET_ARCHITECTURE.md` and `FLEET_IMPLEMENTATION_STATUS.md` to distinguish implemented reservations from the still-pending ComfyUI lifecycle.
+
+### Verification
+- Focused GPU scheduler tests: 8 passed.
+- Full test suite: 56 passed, 1 skipped (symlink creation unavailable).
+- Python compilation passed for the scheduler, MCP server and tests.
+- MCP import confirmed all four GPU tools are registered (42 tools total).
+
+### Remaining
+- This does not reserve against VRAM consumed by unrelated local processes after the telemetry snapshot; it coordinates only Robist-managed reservations.
+- Approved ComfyUI workflow templates, signed submit/progress/cancel dispatch, bounded artifact retrieval and physical GPU-worker acceptance remain pending.
+- Phase 5 lifecycle/update work, Phase 6 security acceptance, production signing and physical three-PC acceptance remain outstanding.

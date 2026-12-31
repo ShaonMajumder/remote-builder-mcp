@@ -13,7 +13,7 @@ Last updated: 2026-12-31
 | Phase 4A — Hardware and health telemetry | Implemented in code | Validate on installed GPU PC and work laptop |
 | Phase 4B — Remote file operations | Implemented in code | Physical LAN/relay worker acceptance, race/expiry hardening and security review pending |
 | Phase 4C — Controlled remote execution | Read-only implementation in code | Writable workspace staging/writeback, physical worker acceptance, installed-service token validation and independent security review |
-| Phase 4D — GPU workload orchestration | In progress | GPU capacity selection implemented; ComfyUI job lifecycle, reservations and artifact retrieval pending |
+| Phase 4D — GPU workload orchestration | In progress | GPU selection and session-scoped VRAM reservations implemented; ComfyUI job lifecycle and artifact retrieval pending |
 | Phase 5 — Updates and lifecycle | Pending | Full implementation |
 | Phase 6 — Security acceptance | Pending | Full release gate |
 
@@ -78,14 +78,15 @@ Last updated: 2026-12-31
 - Automated Windows tests cover AppContainer token/Low integrity, no loopback network, inability to read service-state files or change workspace ACLs, bounded output, cancellation, shell denial, signed task/result verification, replay handling, grant revocation and heartbeat dispatch.
 - Physical acceptance on the installed secondary service, descendant-process termination, expiry/revocation during a live job, LAN/relay operation and independent Windows security review remain release gates.
 
-### Phase 4D — GPU capacity-aware selection (initial slice)
+### Phase 4D — GPU capacity-aware selection and reservations (current increment)
 
-- Added `src/remote_builder_mcp/gpu_scheduler.py` and MCP tool `select_gpu_node`.
+- Added `src/remote_builder_mcp/gpu_scheduler.py` and MCP tools `select_gpu_node`, `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations`.
 - Ranks online, trusted GPUs using telemetry no older than 60 seconds; samples the main PC's GPU telemetry on demand.
 - Supports minimum free VRAM, GPU model substring, exact node ID, maximum utilization and maximum temperature filters.
-- Stale, malformed, missing or untrusted telemetry is not treated as available capacity.
-- This is a read-only recommendation: it does not reserve capacity or submit a ComfyUI workflow.
-- Five focused scheduler tests pass.
+- Coordinator-owned reservations are serialized in SQLite, subtract active reservations from fresh reported free VRAM, are bound to the creating MCP session, expire after a bounded TTL and can be explicitly released by their owner.
+- Reservation/release actions are recorded in fleet audit events. This prevents the coordinator from allocating the same reported VRAM to concurrent reservations; it does not guarantee that unrelated local GPU processes will not consume VRAM afterward.
+- ComfyUI workflow submission and artifact retrieval are still not implemented.
+- Eight focused scheduler tests pass.
 
 ## Not complete / release blockers
 
@@ -95,16 +96,16 @@ Last updated: 2026-12-31
 - The direct LAN mTLS and relay paths still need a real three-PC network acceptance run, firewall/mDNS validation, sleep/resume and main-node restart testing.
 - Phase 4A telemetry has automated coverage but has not yet been validated on the two physical secondary PCs.
 - Phase 4B remote file operations and Phase 4C controlled read-only execution are implemented in code; physical secondary-PC LAN/relay acceptance remains pending. Phase 4C verifies a no-capability, Low-integrity AppContainer token, denies workspace writes and service-state reads, blocks loopback networking, bounds output and supports cancellation. Writable execution remains disabled until isolated workspace staging/writeback is implemented. The installed service-token ancestry, descendant-process termination, expiry/revocation during a live job and independent Windows security review still require acceptance. Mutating pytest, desktop/process control and GPU workload execution are not enabled.
-- Phase 4D remains incomplete: no GPU reservation/queue semantics, approved ComfyUI workflow registry, signed submit/progress/cancel protocol, bounded artifact retrieval or physical GPU-worker acceptance.
+- Phase 4D remains incomplete: coordinator-owned session-scoped VRAM reservations with TTL/release are implemented, but no approved ComfyUI workflow registry, signed submit/progress/cancel protocol, bounded artifact retrieval or physical GPU-worker acceptance exists.
 - No signed update/rollback, certificate renewal or unattended re-pair workflow.
 - No full security acceptance suite or independent review.
 
 ## Validation
 
-- Full suite after Phase 4D scheduler: 53 tests passed; 1 skipped because symlink creation is unavailable in this environment.
+- Full suite after GPU reservation increment: 56 tests passed; 1 skipped because symlink creation is unavailable in this environment.
 - Python compilation passed for the fleet coordinator, transport, server, agent, execution and GPU scheduler modules.
 - git diff --check passed.
-- MCP server import verified the Phase 4C execution tools and the Phase 4D `select_gpu_node` tool are registered (39 tools total).
+- MCP server import verified the GPU tools `select_gpu_node`, `reserve_gpu_node`, `release_gpu_reservation` and `list_gpu_reservations` are registered (42 tools total).
 - TLS 1.3 integration verified file-task dispatch followed by signed execution-task dispatch and worker-signed result acceptance over the existing mTLS channel.
 - Windows AppContainer tests verified AppContainer token state, zero capabilities, Low integrity, loopback network denial, service-state read denial, workspace ACL modification denial, 64 KiB output ceiling, cancellation and cleanup.
 - The PyInstaller archive was inspected to verify the execution runtime and dispatch modules are packaged and the diagnostic probe is excluded.

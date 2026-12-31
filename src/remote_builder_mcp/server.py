@@ -1468,6 +1468,42 @@ def select_gpu_node(
 
 
 @mcp.tool()
+def reserve_gpu_node(
+    session_id: str, requested_vram_mib: float,
+    min_free_vram_mib: float = 0, gpu_name: str = "", node_id: str = "",
+    max_utilization_percent: float = 95, max_temperature_c: float = 85,
+    ttl_seconds: int = 900,
+) -> dict[str, Any]:
+    """Atomically reserve VRAM on a fresh, online, trusted GPU; reservation expires automatically."""
+    fleet.ensure_local_node(DB_PATH, BASE_DIR)
+    result = gpu_scheduler.reserve_gpu_node(
+        DB_PATH, session_id=session_id, requested_vram_mib=requested_vram_mib,
+        min_free_vram_mib=min_free_vram_mib, gpu_name=gpu_name, node_id=node_id,
+        max_utilization_percent=max_utilization_percent,
+        max_temperature_c=max_temperature_c, ttl_seconds=ttl_seconds,
+    )
+    _audit_log("reserve_gpu_node", "reserved", result["reservation_id"], session_id=session_id,
+               detail=f"node_id={result['node_id']} gpu_index={result['gpu_index']} vram_mib={requested_vram_mib}")
+    return result
+
+
+@mcp.tool()
+def release_gpu_reservation(reservation_id: str, session_id: str) -> dict[str, Any]:
+    """Release a GPU VRAM reservation owned by this MCP session."""
+    result = gpu_scheduler.release_gpu_reservation(DB_PATH, reservation_id, session_id)
+    _audit_log("release_gpu_reservation", "released", reservation_id, session_id=session_id)
+    return result
+
+
+@mcp.tool()
+def list_gpu_reservations(session_id: str) -> list[dict[str, Any]]:
+    """List GPU capacity reservations owned by this MCP session."""
+    if not session_id.strip():
+        raise ValueError("session_id is required.")
+    return gpu_scheduler.list_gpu_reservations(DB_PATH, session_id)
+
+
+@mcp.tool()
 def node_health_check(node_id: str) -> dict[str, Any]:
     """Check local health or report remote worker health from fresh signed telemetry."""
     fleet.ensure_local_node(DB_PATH, BASE_DIR)

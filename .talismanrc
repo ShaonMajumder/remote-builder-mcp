@@ -6,7 +6,7 @@ fileignoreconfig:
     checksum: b82c10650852a2d50fb67dfff2fabe31ccd5a359ca9cc59024d531bbcd37ab3b
     ignore_detectors: [entropy]
   - filename: docs/MULTI_NODE_FLEET_ARCHITECTURE.md
-    checksum: 6a2c924cddeb72d4782632de91fb96aee58baed6f4a39a2de64db251d6026838
+    checksum: a8f55a58e5af928463c33b7e3cd7f8c0a555cc2625e03e766651380858f6440e
   - filename: .env.example
     checksum: 76a9dcd6a32e16133409957c216b340144189aa9ede282ee1f0cac016a8117a2
   - filename: src/remote_builder_mcp/server.py
@@ -58,13 +58,13 @@ fileignoreconfig:
   - filename: FLEET_IMPLEMENTATION_STATUS.md
     checksum: df24728abb57e4b31fe60a4cdd10f1aeb8f7959e6bfa1a49258c467c065ceff9
   - filename: AGENT.md
-    checksum: b6fd5c6d7f9b44f378624ac35d265c33e67cf2b95310be99838d34fe0a084756
+    checksum: e998e08ccab63276a879d5ffd6ea62b73328a21b33518e42b000a529d72a0ae1
   - filename: README.md
     checksum: 4ff0ee435cf93c7cb4164979c3ce1ac5d4abdf43c4ef9742b0c70877126304cf
   - filename: AGENT-fleet-phase4d-gpu-scheduling.md
-    checksum: d10aa099194fedc81d4e3553b33626aaaee0fd7f0d15d6af39982d03e3131fef
+    checksum: 29784637626b4e759c468be8c621fe3cf575b3ad823b2451582ea3044ab3e3d2
   - filename: src/remote_builder_mcp/gpu_scheduler.py
-    checksum: 34282044bdf9f705ecf1a6ab1ff3867d925fbcda5feeae6fb5eab17f42fd2d12
+    checksum: 8955096e59c5b09aaa7c5aeeb5246b21bc0b0b42cf434ebaa94fa87feaedfeb5
   - filename: node_agent/execution_dispatch.py
     checksum: c81f60515f1e7a82234409b18e342deb60122b7479d2dfe0592887a0326fdab6
   - filename: node_agent/agent.py

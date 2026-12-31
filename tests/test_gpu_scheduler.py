@@ -87,6 +87,49 @@ class GpuSchedulerTests(unittest.TestCase):
         result = gpu_scheduler.select_gpu_node(self.db_path, node_id="gpu-b", now=self.now)
         self.assertEqual([item["node_id"] for item in result["candidates"]], ["gpu-b"])
 
+    def test_reservation_reduces_capacity_for_next_request(self):
+        self.add_node("gpu-a", gpu=[self.gpu("RTX 4090", 24000, 4000)])
+        first = gpu_scheduler.reserve_gpu_node(
+            self.db_path, session_id="session-a", requested_vram_mib=12000,
+            node_id="gpu-a", now=self.now,
+        )
+        self.assertEqual(first["node_id"], "gpu-a")
+        self.assertEqual(first["available_after_reservations_mib"], 8000)
+        with self.assertRaises(gpu_scheduler.GpuSchedulingError):
+            gpu_scheduler.reserve_gpu_node(
+                self.db_path, session_id="session-b", requested_vram_mib=9000,
+                node_id="gpu-a", now=self.now,
+            )
+
+    def test_reservation_expires_and_can_be_released_by_owner(self):
+        self.add_node("gpu-a", gpu=[self.gpu("RTX 4090", 24000, 4000)])
+        reservation = gpu_scheduler.reserve_gpu_node(
+            self.db_path, session_id="session-a", requested_vram_mib=12000,
+            node_id="gpu-a", ttl_seconds=30, now=self.now,
+        )
+        with self.assertRaises(gpu_scheduler.GpuSchedulingError):
+            gpu_scheduler.release_gpu_reservation(self.db_path, reservation["reservation_id"], "other-session")
+        released = gpu_scheduler.release_gpu_reservation(
+            self.db_path, reservation["reservation_id"], "session-a",
+        )
+        self.assertTrue(released["released"])
+        listed = gpu_scheduler.list_gpu_reservations(self.db_path, "session-a")
+        self.assertFalse(listed[0]["active"])
+
+    def test_expired_reservations_do_not_block_new_capacity(self):
+        self.add_node("gpu-a", gpu=[self.gpu("RTX 4090", 24000, 4000)])
+        gpu_scheduler.reserve_gpu_node(
+            self.db_path, session_id="session-a", requested_vram_mib=12000,
+            node_id="gpu-a", now=self.now,
+        )
+        with fleet._db(self.db_path) as conn:
+            conn.execute("UPDATE fleet_nodes SET telemetry_at=? WHERE node_id='gpu-a'", (self.now + 901,))
+        next_reservation = gpu_scheduler.reserve_gpu_node(
+            self.db_path, session_id="session-b", requested_vram_mib=12000,
+            node_id="gpu-a", now=self.now + 901,
+        )
+        self.assertEqual(next_reservation["node_id"], "gpu-a")
+
 
 if __name__ == "__main__":
     unittest.main()
